@@ -1,0 +1,15 @@
+[Unit]
+Description=KW CodeReview dashboard (read-only)
+After=network-online.target
+
+[Service]
+Type=simple
+User=kwcr-svc
+WorkingDirectory=/opt/kwcr
+EnvironmentFile=/opt/kwcr/.env.dashboard
+UMask=0077
+ExecStart=/usr/local/bin/node /opt/kwcr/dist/cli/index.js dashboard
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

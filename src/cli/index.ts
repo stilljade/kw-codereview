@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -26,8 +26,21 @@ import {
   type GatewayRequestReceipt,
   type ReviewNotificationEvent,
 } from '../contracts/index.js';
+import {
+  assertServeCredentialsClean,
+  DEFAULT_REVIEW_POLICY,
+  loadReviewPolicy,
+  startServe,
+  type ServeExecutionConfig,
+  type StartServeOptions,
+} from '../controller/index.js';
 import { formatDoctorReport, runDoctor } from '../doctor/index.js';
 import { startGateway } from '../gateway/index.js';
+import {
+  assertDashboardCredentialsClean,
+  registerDashboardRoutes,
+  startDashboardServer,
+} from '../observability/dashboard.js';
 import {
   inspectReportFile,
   inspectStatsFromDb,
@@ -41,12 +54,14 @@ import {
   type PreloadedDiff,
 } from '../preflight/index.js';
 import {
+  DiscoveryModeSchema,
   FeishuAggregator,
   loadAccountMap,
   loadProjectRoutes,
 } from '../publisher/feishu-aggregator/index.js';
 import { GitLabPublisher } from '../publisher/gitlab.js';
 import { createUdsFetch, runReviewLoop } from '../review/engine/index.js';
+import { loadPriceTable } from '../review/engine/pricing.js';
 import { buildInitialReviewMessages } from '../review/prompts/index.js';
 import { createReviewTools } from '../review/tools/index.js';
 import { migrate, openDb, StorageRepository } from '../storage/index.js';
@@ -84,7 +99,7 @@ Usage:
   kwcr <command> [options]
 
 Commands:
-  serve         Start MR discovery & orchestration service (Milestone 3)
+  serve         Start MR discovery & orchestration service
   gateway       Start local UDS model billing & whitelist gateway
   ctl           Manage job leases and daily budget circuit breaker
   review        Execute sandboxed read-only MR review loop
@@ -92,7 +107,7 @@ Commands:
   publish       Publish verified review deliveries to GitLab
   feishu-flush  Flush pending Feishu notifications (immediate|window|weekly-report)
   doctor        Run read-only environment & configuration diagnostics
-  dashboard     Start local read-only observability dashboard (Milestone 3)
+  dashboard     Start local read-only observability dashboard
   inspect       Inspect a review report JSON or query SQLite metrics
 
 Run "kwcr <command> --help" for command-specific options.`;
@@ -1401,24 +1416,508 @@ Environment variables:
   }
 }
 
-function handleMilestonePlaceholder(
-  command: string,
-  milestone: 'Milestone 3',
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parsePort(raw: string, label: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${label} must be an integer TCP port between 0 and 65535`);
+  }
+  const port = Number(trimmed);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`${label} must be an integer TCP port between 0 and 65535`);
+  }
+  return port;
+}
+
+function isSameSecret(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  const a = createHash('sha256').update(left, 'utf8').digest();
+  const b = createHash('sha256').update(right, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
+async function waitForShutdownSignal(signal?: AbortSignal): Promise<void> {
+  await new Promise<void>((resolveStop) => {
+    const stop = () => {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      signal?.removeEventListener('abort', stop);
+      resolveStop();
+    };
+    if (signal?.aborted) {
+      stop();
+      return;
+    }
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
+async function handleServe(
   args: string[],
+  env: NodeJS.ProcessEnv,
   out: (s: string) => void,
   err: (s: string) => void,
-): number {
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
   const { values } = parseArgs({
     args,
-    options: { help: { type: 'boolean', short: 'h' } },
-    strict: false,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      config: { type: 'string' },
+      policy: { type: 'string' },
+      db: { type: 'string' },
+      'gitlab-url': { type: 'string' },
+      'bot-username': { type: 'string' },
+      mode: { type: 'string' },
+      'writer-socket': { type: 'string' },
+      'webhook-host': { type: 'string' },
+      'webhook-port': { type: 'string' },
+      'allowed-hosts': { type: 'string' },
+      'allowed-origins': { type: 'string' },
+      'dashboard-port': { type: 'string' },
+      'gateway-socket': { type: 'string' },
+      'gateway-admin-socket': { type: 'string' },
+      'receipt-dir': { type: 'string' },
+      'lease-dir': { type: 'string' },
+      'cache-root': { type: 'string' },
+      'snapshot-root': { type: 'string' },
+      'output-root': { type: 'string' },
+      'default-rules': { type: 'string' },
+      'discover-only': { type: 'boolean' },
+      once: { type: 'boolean' },
+    },
+    strict: true,
   });
+
   if (values.help) {
-    out(`Usage: kwcr ${command} [options]\n\nNote: "${command}" is a placeholder scheduled for ${milestone}.`);
+    out(`Usage: kwcr serve [options]
+
+Options:
+  --config <yaml>               Project routes YAML (default: KW_PROJECT_ROUTE_FILE or config/project-routes.yaml)
+  --policy <yaml>               Review policy YAML (default: KW_POLICY_FILE or config/review-policy.yaml)
+  --db <path>                   SQLite state database path (default: KW_DB_PATH or ./state/kwcr.sqlite)
+  --gitlab-url <url>            GitLab base URL (default: GITLAB_URL, required)
+  --bot-username <name>         GitLab bot username (default: GITLAB_BOT_USERNAME, required)
+  --mode <mode>                 Discovery mode: pull_only | webhook | webhook_with_fallback | hybrid (default: KW_DISCOVERY_MODE or config)
+  --writer-socket <sock>        Optional Path A UDS single-writer socket path (default: KW_WRITER_SOCKET)
+  --webhook-host <host>         Webhook bind host (non-pull_only modes only, default: 127.0.0.1)
+  --webhook-port <port>         Webhook bind port (non-pull_only modes only, default: 8080)
+  --allowed-hosts <csv>         Allowed Host header values (default: KW_ALLOWED_HOSTS)
+  --allowed-origins <csv>       Allowed Origin header values (default: KW_ALLOWED_ORIGINS)
+  --dashboard-port <port>       Optional loopback port to mount read-only /dashboard (requires KW_DASHBOARD_AUTH_TOKEN)
+  --gateway-socket <sock>       Gateway business UDS path (default: KW_GATEWAY_SOCKET; required unless --once --discover-only)
+  --gateway-admin-socket <sock> Gateway admin UDS path (default: KW_GATEWAY_ADMIN_SOCKET; required unless --once --discover-only)
+  --receipt-dir <dir>           Gateway receipt directory (default: KW_RECEIPT_DIR; required unless --once --discover-only)
+  --lease-dir <dir>             Supervisor lease directory (default: KW_LEASE_DIR; required unless --once --discover-only)
+  --cache-root <dir>            Bare Git repo cache directory (default: KW_CACHE_ROOT; required unless --once --discover-only)
+  --snapshot-root <dir>         Read-only snapshot root directory (default: KW_SNAPSHOT_ROOT; required unless --once --discover-only)
+  --output-root <dir>           Per-run writable output root directory (default: KW_OUTPUT_ROOT; required unless --once --discover-only)
+  --default-rules <path>        Global default rules Markdown path (default: KW_DEFAULT_RULES_FILE; required unless --once --discover-only)
+  --discover-only               Discovery-only inventory mode (ONLY permitted together with --once)
+  --once                        Run one pollOnce() cycle, output JSON summary, and exit cleanly
+  -h, --help                    Show this help message
+
+Environment variables:
+  GITLAB_READ_TOKEN             Required read-only GitLab token (fail-closed if empty)
+  GITLAB_URL                    GitLab base URL (if --gitlab-url omitted)
+  GITLAB_BOT_USERNAME           GitLab bot username (if --bot-username omitted)
+  KW_GATEWAY_ADMIN_TOKEN        Required gateway admin token (env only; required unless --once --discover-only)
+  KW_GATEWAY_SOCKET             Gateway business UDS path
+  KW_GATEWAY_ADMIN_SOCKET       Gateway admin UDS path
+  KW_RECEIPT_DIR                Gateway receipt directory
+  KW_LEASE_DIR                  Supervisor lease directory
+  KW_CACHE_ROOT                 Bare Git repo cache directory
+  KW_SNAPSHOT_ROOT              Read-only snapshot root directory
+  KW_OUTPUT_ROOT                Per-run writable output root directory
+  KW_DEFAULT_RULES_FILE         Global default rules Markdown path
+  KW_WEBHOOK_SECRET             Required in webhook / webhook_with_fallback / hybrid modes
+  KW_INTERNAL_AUTH_SECRET       Required when --writer-socket / KW_WRITER_SOCKET is enabled
+  KW_DASHBOARD_AUTH_TOKEN       Required when --dashboard-port is set (must differ from webhook/internal secrets)
+
+Forbidden environment variables (fail-closed):
+  DEEPSEEK_API_KEY, GITLAB_WRITE_TOKEN, FEISHU_*`);
+    return EXIT_CODES.completed;
+  }
+
+  // Hard credential isolation gate (fail-closed)
+  assertServeCredentialsClean(env);
+
+  const gitlabReadToken = env.GITLAB_READ_TOKEN?.trim();
+  if (!gitlabReadToken) {
+    err('Security error: serve requires non-empty GITLAB_READ_TOKEN in environment (fail-closed)');
     return EXIT_CODES.failed;
   }
-  err(`Command "${command}" is not implemented yet (scheduled for ${milestone}).`);
-  return EXIT_CODES.failed;
+
+  const gitlabBaseUrl = values['gitlab-url']?.trim() || env.GITLAB_URL?.trim();
+  const botUsername = values['bot-username']?.trim() || env.GITLAB_BOT_USERNAME?.trim();
+  if (!gitlabBaseUrl || !botUsername) {
+    err('serve requires --gitlab-url (or GITLAB_URL) and --bot-username (or GITLAB_BOT_USERNAME)');
+    return EXIT_CODES.failed;
+  }
+
+  const configPath =
+    values.config?.trim() ||
+    env.KW_PROJECT_ROUTE_FILE?.trim() ||
+    resolveDefaultConfigFile('config/project-routes.yaml');
+  const routes = loadProjectRoutes(configPath);
+
+  const explicitPolicyPath = values.policy?.trim() || env.KW_POLICY_FILE?.trim();
+  const defaultPolicyPath = resolveDefaultConfigFile('config/review-policy.yaml');
+  const policy = explicitPolicyPath
+    ? loadReviewPolicy(explicitPolicyPath)
+    : existsSync(defaultPolicyPath)
+      ? loadReviewPolicy(defaultPolicyPath)
+      : DEFAULT_REVIEW_POLICY;
+
+  const rawMode = values.mode?.trim() || env.KW_DISCOVERY_MODE?.trim() || routes.discovery.mode;
+  const parsedMode = DiscoveryModeSchema.safeParse(rawMode);
+  if (!parsedMode.success) {
+    err(
+      `Invalid discovery mode "${rawMode}": expected pull_only, webhook, webhook_with_fallback, or hybrid`,
+    );
+    return EXIT_CODES.failed;
+  }
+  const discoveryMode = parsedMode.data;
+
+  const rawDbPath = values.db?.trim() || env.KW_DB_PATH?.trim() || './state/kwcr.sqlite';
+  const resolvedDbPath = rawDbPath === ':memory:' ? ':memory:' : resolve(rawDbPath);
+  const writerSocketPath =
+    values['writer-socket']?.trim() || env.KW_WRITER_SOCKET?.trim() || undefined;
+  const webhookHost = values['webhook-host']?.trim() || undefined;
+  const webhookPort =
+    values['webhook-port'] !== undefined
+      ? parsePort(values['webhook-port'], '--webhook-port')
+      : undefined;
+
+  const allowedHostsRaw = values['allowed-hosts'] ?? env.KW_ALLOWED_HOSTS;
+  const allowedOriginsRaw = values['allowed-origins'] ?? env.KW_ALLOWED_ORIGINS;
+  const allowedHosts = allowedHostsRaw !== undefined ? parseCsvList(allowedHostsRaw) : undefined;
+  const allowedOrigins =
+    allowedOriginsRaw !== undefined ? parseCsvList(allowedOriginsRaw) : undefined;
+
+  let attachRoutes: StartServeOptions['attachRoutes'];
+  let dashboardHttp: StartServeOptions['dashboardHttp'];
+  if (values['dashboard-port'] !== undefined) {
+    const dashboardPort = parsePort(values['dashboard-port'], '--dashboard-port');
+    const rawDashboardToken = env.KW_DASHBOARD_AUTH_TOKEN;
+    const dashboardToken = rawDashboardToken?.trim();
+    if (!dashboardToken || /\s/.test(rawDashboardToken ?? '')) {
+      err(
+        'Security error: serve --dashboard-port requires non-empty KW_DASHBOARD_AUTH_TOKEN without whitespace',
+      );
+      return EXIT_CODES.failed;
+    }
+    const webhookSecret = env.KW_WEBHOOK_SECRET?.trim();
+    const internalSecret = env.KW_INTERNAL_AUTH_SECRET?.trim();
+    if (
+      isSameSecret(dashboardToken, webhookSecret) ||
+      isSameSecret(dashboardToken, internalSecret)
+    ) {
+      err(
+        'Security error: KW_DASHBOARD_AUTH_TOKEN must not equal KW_WEBHOOK_SECRET or KW_INTERNAL_AUTH_SECRET',
+      );
+      return EXIT_CODES.failed;
+    }
+
+    let fxUsdToCny: number | undefined;
+    const fxRaw = env.KW_FX_USD_TO_CNY?.trim();
+    if (fxRaw) {
+      fxUsdToCny = Number(fxRaw);
+      if (!Number.isFinite(fxUsdToCny) || fxUsdToCny <= 0) {
+        err('KW_FX_USD_TO_CNY must be a positive number');
+        return EXIT_CODES.failed;
+      }
+    }
+
+    const explicitPricePath = env.KW_PRICE_TABLE_FILE?.trim() || env.KW_PRICE_TABLE?.trim();
+    const defaultPricePath = resolveDefaultConfigFile('config/price-table.json');
+    const priceTable = explicitPricePath
+      ? loadPriceTable(resolve(explicitPricePath))
+      : existsSync(defaultPricePath)
+        ? loadPriceTable(defaultPricePath)
+        : undefined;
+
+    dashboardHttp = { host: '127.0.0.1', port: dashboardPort };
+    attachRoutes = (app) => {
+      registerDashboardRoutes(app, {
+        dbPath: resolvedDbPath,
+        authToken: dashboardToken,
+        host: '127.0.0.1',
+        port: dashboardPort,
+        allowedHosts,
+        allowedOrigins,
+        fxUsdToCny,
+        dailyBudgetUsd: policy.budget_defaults.daily_budget_usd,
+        dailyBudgetAction: policy.budget_defaults.action,
+        priceTable,
+      });
+    };
+  }
+
+  const discoverOnly = Boolean(values['discover-only']);
+  if (discoverOnly && !values.once) {
+    err('serve --discover-only is only allowed together with --once');
+    return EXIT_CODES.failed;
+  }
+
+  let executionConfig: ServeExecutionConfig | undefined;
+  if (!discoverOnly) {
+    const gatewaySocket = values['gateway-socket']?.trim() || env.KW_GATEWAY_SOCKET?.trim() || '';
+    const adminSocket =
+      values['gateway-admin-socket']?.trim() || env.KW_GATEWAY_ADMIN_SOCKET?.trim() || '';
+    const adminToken = env.KW_GATEWAY_ADMIN_TOKEN?.trim() || '';
+    const receiptDir = values['receipt-dir']?.trim() || env.KW_RECEIPT_DIR?.trim() || '';
+    const leaseDir = values['lease-dir']?.trim() || env.KW_LEASE_DIR?.trim() || '';
+    const cacheRoot = values['cache-root']?.trim() || env.KW_CACHE_ROOT?.trim() || '';
+    const snapshotRoot = values['snapshot-root']?.trim() || env.KW_SNAPSHOT_ROOT?.trim() || '';
+    const outputRoot = values['output-root']?.trim() || env.KW_OUTPUT_ROOT?.trim() || '';
+    const defaultRulesPath =
+      values['default-rules']?.trim() ||
+      env.KW_DEFAULT_RULES_FILE?.trim() ||
+      env.KW_DEFAULT_RULES?.trim() ||
+      '';
+    const explicitPricePath = env.KW_PRICE_TABLE_FILE?.trim() || env.KW_PRICE_TABLE?.trim();
+
+    const missingExec: string[] = [];
+    if (!gatewaySocket) missingExec.push('--gateway-socket / KW_GATEWAY_SOCKET');
+    if (!adminSocket) missingExec.push('--gateway-admin-socket / KW_GATEWAY_ADMIN_SOCKET');
+    if (!adminToken) missingExec.push('KW_GATEWAY_ADMIN_TOKEN');
+    if (!receiptDir) missingExec.push('--receipt-dir / KW_RECEIPT_DIR');
+    if (!leaseDir) missingExec.push('--lease-dir / KW_LEASE_DIR');
+    if (!cacheRoot) missingExec.push('--cache-root / KW_CACHE_ROOT');
+    if (!snapshotRoot) missingExec.push('--snapshot-root / KW_SNAPSHOT_ROOT');
+    if (!outputRoot) missingExec.push('--output-root / KW_OUTPUT_ROOT');
+    if (!defaultRulesPath) missingExec.push('--default-rules / KW_DEFAULT_RULES_FILE');
+
+    if (missingExec.length > 0) {
+      err(
+        `serve requires execution configuration (${missingExec.join(', ')}) unless running with --once --discover-only`,
+      );
+      return EXIT_CODES.failed;
+    }
+
+    executionConfig = {
+      gatewaySocket,
+      adminSocket,
+      adminToken,
+      receiptDir,
+      leaseDir,
+      cacheRoot,
+      snapshotRoot,
+      outputRoot,
+      defaultRulesPath,
+      reviewCliPath: resolve(PACKAGE_ROOT, 'dist/cli/index.js'),
+      priceTablePath: explicitPricePath ? resolve(explicitPricePath) : undefined,
+    };
+  }
+
+  const handle = await startServe({
+    routes,
+    policy,
+    env,
+    dbPath: resolvedDbPath,
+    gitlabBaseUrl,
+    gitlabReadToken,
+    botUsername,
+    gitlabFetch: fetchImpl,
+    discoveryMode,
+    executionConfig,
+    discoverOnly,
+    enableUdsWriter: Boolean(writerSocketPath),
+    writerSocketPath,
+    allowedHosts,
+    allowedOrigins,
+    webhookHost,
+    webhookPort,
+    attachRoutes,
+    dashboardHttp,
+    enablePollTimer: !values.once,
+  });
+
+  try {
+    if (values.once) {
+      const poll = await handle.pollOnce();
+      if (!discoverOnly) {
+        await handle.scheduler.drain();
+      }
+      out(
+        JSON.stringify({
+          mode: handle.discoveryMode,
+          recovery: handle.recovery,
+          poll,
+        }),
+      );
+      return EXIT_CODES.completed;
+    }
+
+    out(
+      JSON.stringify({
+        status: 'listening',
+        mode: handle.discoveryMode,
+        recovery: handle.recovery,
+        udsWriter: handle.udsWriter?.socketPath ?? null,
+        webhookListening: Boolean(handle.webhookServer),
+        dashboardListening: Boolean(handle.dashboardServer),
+      }),
+    );
+    await waitForShutdownSignal(signal);
+    return EXIT_CODES.completed;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function handleDashboard(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      db: { type: 'string' },
+      host: { type: 'string' },
+      port: { type: 'string' },
+      project: { type: 'string' },
+      'allowed-hosts': { type: 'string' },
+      'allowed-origins': { type: 'string' },
+      'fx-usd-to-cny': { type: 'string' },
+      'daily-budget-usd': { type: 'string' },
+      'daily-budget-action': { type: 'string' },
+      'price-table': { type: 'string' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr dashboard [options]
+
+Options:
+  --db <path>                       SQLite state database path (default: KW_DB_PATH or ./state/kwcr.sqlite)
+  --host <host>                     Bind host (default: 127.0.0.1)
+  --port <port>                     Bind port (default: KW_DASHBOARD_PORT or 8787)
+  --project <id>                    Optional single-project scope lock
+  --allowed-hosts <csv>             Additional allowed Host headers (default: KW_ALLOWED_HOSTS)
+  --allowed-origins <csv>           Additional allowed Origin headers (default: KW_ALLOWED_ORIGINS)
+  --fx-usd-to-cny <rate>            Optional USD-to-CNY exchange rate (default: KW_FX_USD_TO_CNY)
+  --daily-budget-usd <usd>          Optional daily USD budget limit (default: KW_DAILY_BUDGET_USD)
+  --daily-budget-action <action>    pause_all | p0_risk_only (default: KW_DAILY_BUDGET_ACTION)
+  --price-table <path>              Price table JSON path (default: KW_PRICE_TABLE_FILE or KW_PRICE_TABLE)
+  -h, --help                        Show this help message
+
+Environment variables:
+  KW_DASHBOARD_AUTH_TOKEN           Required Bearer token (env only; CLI token flags are forbidden)
+
+Forbidden environment variables (fail-closed):
+  DEEPSEEK_API_KEY, GITLAB_READ_TOKEN, GITLAB_WRITE_TOKEN, FEISHU_*, KW_WEBHOOK_SECRET`);
+    return EXIT_CODES.completed;
+  }
+
+  // Hard credential isolation gate (fail-closed)
+  assertDashboardCredentialsClean(env);
+
+  const rawAuthToken = env.KW_DASHBOARD_AUTH_TOKEN;
+  const authToken = rawAuthToken?.trim();
+  if (!authToken || /\s/.test(rawAuthToken ?? '')) {
+    err(
+      'Security error: dashboard requires non-empty KW_DASHBOARD_AUTH_TOKEN in environment without whitespace',
+    );
+    return EXIT_CODES.failed;
+  }
+
+  const rawDbPath = values.db?.trim() || env.KW_DB_PATH?.trim() || './state/kwcr.sqlite';
+  const dbPath = rawDbPath === ':memory:' ? ':memory:' : resolve(rawDbPath);
+  const host = values.host?.trim() || '127.0.0.1';
+  const port = parsePort(values.port ?? env.KW_DASHBOARD_PORT ?? '8787', '--port');
+  const projectId = values.project?.trim() || undefined;
+
+  const allowedHostsRaw = values['allowed-hosts'] ?? env.KW_ALLOWED_HOSTS;
+  const allowedOriginsRaw = values['allowed-origins'] ?? env.KW_ALLOWED_ORIGINS;
+  const allowedHosts = allowedHostsRaw !== undefined ? parseCsvList(allowedHostsRaw) : undefined;
+  const allowedOrigins =
+    allowedOriginsRaw !== undefined ? parseCsvList(allowedOriginsRaw) : undefined;
+
+  let fxUsdToCny: number | undefined;
+  const fxRaw = values['fx-usd-to-cny']?.trim() || env.KW_FX_USD_TO_CNY?.trim();
+  if (fxRaw) {
+    fxUsdToCny = Number(fxRaw);
+    if (!Number.isFinite(fxUsdToCny) || fxUsdToCny <= 0) {
+      err('--fx-usd-to-cny / KW_FX_USD_TO_CNY must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  let dailyBudgetUsd: number | undefined;
+  const budgetRaw = values['daily-budget-usd']?.trim() || env.KW_DAILY_BUDGET_USD?.trim();
+  if (budgetRaw) {
+    dailyBudgetUsd = Number(budgetRaw);
+    if (!Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd <= 0) {
+      err('--daily-budget-usd / KW_DAILY_BUDGET_USD must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  let dailyBudgetAction: 'pause_all' | 'p0_risk_only' | undefined;
+  const actionRaw = values['daily-budget-action']?.trim() || env.KW_DAILY_BUDGET_ACTION?.trim();
+  if (actionRaw) {
+    if (actionRaw !== 'pause_all' && actionRaw !== 'p0_risk_only') {
+      err('--daily-budget-action / KW_DAILY_BUDGET_ACTION must be pause_all or p0_risk_only');
+      return EXIT_CODES.failed;
+    }
+    dailyBudgetAction = actionRaw;
+  }
+
+  const explicitPriceTable =
+    values['price-table']?.trim() ||
+    env.KW_PRICE_TABLE_FILE?.trim() ||
+    env.KW_PRICE_TABLE?.trim();
+  const defaultPriceTable = resolveDefaultConfigFile('config/price-table.json');
+  const priceTable = explicitPriceTable
+    ? loadPriceTable(resolve(explicitPriceTable))
+    : existsSync(defaultPriceTable)
+      ? loadPriceTable(defaultPriceTable)
+      : undefined;
+
+  const srv = await startDashboardServer({
+    dbPath,
+    authToken,
+    host,
+    port,
+    projectId,
+    allowedHosts,
+    allowedOrigins,
+    fxUsdToCny,
+    dailyBudgetUsd,
+    dailyBudgetAction,
+    priceTable,
+  });
+
+  try {
+    out(
+      JSON.stringify({
+        status: 'listening',
+        url: srv.url,
+        projectId: projectId ?? null,
+      }),
+    );
+    await waitForShutdownSignal(signal);
+    return EXIT_CODES.completed;
+  } finally {
+    await srv.close();
+  }
 }
 
 export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
@@ -1451,8 +1950,9 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
       case 'publish':
         return await handlePublish(rest, env, out, err, io.fetchImpl);
       case 'serve':
+        return await handleServe(rest, env, out, err, io.signal, io.fetchImpl);
       case 'dashboard':
-        return handleMilestonePlaceholder(first, 'Milestone 3', rest, out, err);
+        return await handleDashboard(rest, env, out, err, io.signal);
       default:
         err(`Unknown command: "${first}". Run "kwcr --help" to list available commands.`);
         return EXIT_CODES.failed;

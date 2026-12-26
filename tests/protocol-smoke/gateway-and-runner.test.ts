@@ -1516,16 +1516,59 @@ test('CLI end-to-end smoke: 10 subcommands, doctor, CSV formula-injection guard,
   ]);
   assert.equal(cleanFlush.status, 0);
 
-  // (5) M2 subcommands support --help with exit code 0; M3 placeholder subcommands exit with code 3
-  for (const implemented of ['review', 'verify', 'publish']) {
+  // (5) All M2 & M3 first-class subcommands support --help with exit code 0, and enforce fail-closed credential isolation
+  for (const implemented of ['review', 'verify', 'publish', 'serve', 'dashboard']) {
     const res = execCli([implemented, '--help']);
     assert.equal(res.status, 0, `Expected exit code 0 for "${implemented} --help"`);
-    assert.match(res.stdout, new RegExp(`kwcr ${implemented}`));
+    assert.match(res.stdout, new RegExp(`Usage: kwcr ${implemented}`));
   }
-  for (const placeholder of ['serve', 'dashboard']) {
-    const res = execCli([placeholder]);
-    assert.equal(res.status, 3, `Expected exit code 3 for placeholder "${placeholder}"`);
-    assert.match(res.stderr, /Milestone 3/);
+
+  for (const [key, val] of [
+    ['GITLAB_WRITE_TOKEN', 'glpat-forbidden-in-serve'],
+    ['DEEPSEEK_API_KEY', 'sk-forbidden-in-serve'],
+  ] as const) {
+    const blockedServe = execCli(
+      ['serve', '--once', '--config', './config/project-routes.yaml.example', '--db', statsDbPath],
+      {
+        GITLAB_URL: 'https://gitlab.example.invalid',
+        GITLAB_BOT_USERNAME: 'kwcr-bot',
+        GITLAB_READ_TOKEN: 'glpat-read-only-mock',
+        [key]: val,
+      },
+    );
+    assert.notEqual(blockedServe.status, 0, `Expected serve to fail-closed when ${key} is set`);
+    assert.match(blockedServe.stderr, new RegExp(key));
+  }
+
+  const serveSameSecret = execCli(
+    [
+      'serve',
+      '--once',
+      '--config',
+      './config/project-routes.yaml.example',
+      '--db',
+      statsDbPath,
+      '--dashboard-port',
+      '0',
+    ],
+    {
+      GITLAB_URL: 'https://gitlab.example.invalid',
+      GITLAB_BOT_USERNAME: 'kwcr-bot',
+      GITLAB_READ_TOKEN: 'glpat-read-only-mock',
+      KW_WEBHOOK_SECRET: 'shared-secret-forbidden',
+      KW_DASHBOARD_AUTH_TOKEN: 'shared-secret-forbidden',
+    },
+  );
+  assert.notEqual(serveSameSecret.status, 0);
+  assert.match(serveSameSecret.stderr, /KW_DASHBOARD_AUTH_TOKEN/);
+
+  for (const [label, extraEnv] of [
+    ['GITLAB_READ_TOKEN', { GITLAB_READ_TOKEN: 'glpat-forbidden-in-dashboard', KW_DASHBOARD_AUTH_TOKEN: 'dash-tok' }],
+    ['DEEPSEEK_API_KEY', { DEEPSEEK_API_KEY: 'sk-forbidden-in-dashboard', KW_DASHBOARD_AUTH_TOKEN: 'dash-tok' }],
+    ['missing KW_DASHBOARD_AUTH_TOKEN', { KW_DASHBOARD_AUTH_TOKEN: '' }],
+  ] as const) {
+    const blockedDash = execCli(['dashboard', '--db', statsDbPath, '--port', '0'], extraEnv);
+    assert.notEqual(blockedDash.status, 0, `Expected dashboard to fail-closed for ${label}`);
   }
 
   // (6) Missing DB path in inspect --stats exits non-zero with clear error, and ctl lease acquire/revoke works

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.kwcr.dashboard</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/node</string>
+		<string>--env-file=/opt/kwcr/.env.dashboard</string>
+		<string>/opt/kwcr/dist/cli/index.js</string>
+		<string>dashboard</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/opt/kwcr</string>
+	<key>UserName</key>
+	<string>kwcr-svc</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+</dict>
+</plist>

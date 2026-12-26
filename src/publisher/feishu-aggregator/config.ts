@@ -15,9 +15,28 @@ const groupPolicy = {
   quiet_hours: quietHours.optional(),
 };
 
+export const PublishModeSchema = z.enum([
+  'off',
+  'preview_only',
+  'publish_summary',
+  'publish_full',
+  'gitlab_only',
+  'gitlab_and_feishu',
+  'feishu_only',
+]);
+export type PublishMode = z.infer<typeof PublishModeSchema>;
+
+export const DiscoveryModeSchema = z.enum([
+  'pull_only',
+  'webhook',
+  'webhook_with_fallback',
+  'hybrid',
+]);
+export type DiscoveryMode = z.infer<typeof DiscoveryModeSchema>;
+
 const project = z.strictObject({
   project_id: positive,
-  publish_mode: z.enum(['preview_only', 'gitlab_only', 'gitlab_and_feishu', 'feishu_only']),
+  publish_mode: PublishModeSchema,
   feishu_group_id: groupId,
   reviewer_open_ids: z.array(openId).default([]),
   fallback_owner_open_id: openId,
@@ -27,7 +46,7 @@ const project = z.strictObject({
 
 export const ProjectRoutesSchema = z.strictObject({
   discovery: z.strictObject({
-    mode: z.enum(['pull_only', 'webhook', 'hybrid']),
+    mode: DiscoveryModeSchema,
     poll_interval_sec: positive,
     group_ids: z.array(positive),
   }),

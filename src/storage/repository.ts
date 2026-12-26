@@ -93,6 +93,34 @@ export class StorageRepository {
       VALUES (?, ?, ?) ON CONFLICT DO NOTHING`).run(eventType, key ?? null, iso(now));
   }
 
+  upsertAuditCursor(
+    eventType: string, key: string, details: unknown, now = new Date(), options?: { monotonic?: boolean },
+  ): boolean {
+    if (!eventType || !key) throw new RangeError('Invalid audit cursor eventType or key');
+    const condition = options?.monotonic === false
+      ? ''
+      : 'WHERE excluded.occurred_at >= usage_and_audit_log.occurred_at';
+    const result = this.db.prepare(`INSERT INTO usage_and_audit_log(event_type, event_key, details_json, occurred_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(event_type, event_key) WHERE event_key IS NOT NULL
+      DO UPDATE SET details_json = excluded.details_json, occurred_at = excluded.occurred_at
+      ${condition}`)
+      .run(eventType, key, JSON.stringify(details), iso(now));
+    return result.changes !== 0;
+  }
+
+  getAuditCursor<T = unknown>(eventType: string, key: string): { details: T; occurredAt: string } | undefined {
+    const row = this.db.prepare(`SELECT details_json, occurred_at FROM usage_and_audit_log
+      WHERE event_type = ? AND event_key = ?`).get(eventType, key) as
+      | { details_json: string | null; occurred_at: string }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      details: (row.details_json === null ? null : JSON.parse(row.details_json)) as T,
+      occurredAt: row.occurred_at,
+    };
+  }
+
   acquireLease(input: { runId: string; attemptId: string; owner: string; leaseMs: number; now?: Date }): number | undefined {
     const now = iso(input.now);
     const expiresAt = iso(new Date(Date.parse(now) + input.leaseMs));

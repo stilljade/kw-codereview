@@ -1,0 +1,63 @@
+# KW CodeReview v1.3 默认策略配置（脱敏基线）
+policy_version: "1.3.0"
+
+# 发现与轮询节流
+debounce_sec: 20               # 合法范围 15-30
+poll_interval_sec: 30          # 合法范围 30-60
+fallback_poll_interval_sec: 300
+overlap_rescan_sec: 5
+command_cooldown_sec: 300
+
+# 两阶段公平并发调度
+max_workers: 3
+max_per_project: 2
+small_mr_lines_threshold: 300
+hotfix_labels:
+  - hotfix
+  - urgent
+starvation_boost_sec: 600
+
+# 宿主机磁盘与 inode 安全水位
+min_free_disk_mb: 256
+min_free_inodes: 1000
+
+# p0_risk_only 日预算熔断时仍放行的高危路径模式
+p0_risk_path_patterns:
+  - auth
+  - security
+  - payment
+  - billing
+  - crypto
+  - sql
+  - permission
+  - rbac
+  - oauth
+  - token
+  - session
+  - secret
+  - migration
+
+# 默认预算与熔断策略
+budget_defaults:
+  daily_budget_usd: 10
+  action: pause_all
+  max_requests: 12
+  max_cost_usd: 1.5
+  max_output_tokens: 16384
+  max_tool_calls: 24
+  max_input_tokens: 160000
+  max_wall_clock_ms: 180000
+  soft_context_tokens: 64000
+  hard_context_tokens: 96000
+  max_api_retries: 2
+  reserve_final_requests: 1
+  reserve_final_input_tokens: 8000
+  reserve_final_output_tokens: 2048
+  first_byte_timeout_ms: 30000
+  stream_idle_timeout_ms: 30000
+
+# 通知聚合与执行超时窗口
+feishu_window_minutes: 30
+ops_window_minutes: 10
+review_timeout_ms: 180000
+skeptic_timeout_ms: 15000

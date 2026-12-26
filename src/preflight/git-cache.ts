@@ -75,6 +75,8 @@ export interface GitExecOptions {
   timeoutMs?: number;
   maxBuffer?: number;
   encoding?: 'utf8' | 'buffer';
+  extraEnv?: Record<string, string>;
+  redactSecrets?: readonly string[];
 }
 
 export interface GitExecResult<T extends string | Buffer = string> {
@@ -151,6 +153,53 @@ export function buildMinimalGitEnv(
   return clean;
 }
 
+function redactText(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length > 0 && out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function sanitizeGitError(error: unknown, secrets?: readonly string[]): unknown {
+  const validSecrets = (secrets ?? []).filter((s) => s.length > 0);
+  if (validSecrets.length === 0) {
+    return error;
+  }
+  const raw = error as {
+    message?: string;
+    stderr?: string | Buffer;
+    stdout?: string | Buffer;
+    code?: string | number;
+    signal?: string | null;
+  };
+  const baseMsg = error instanceof Error ? error.message : String(error);
+  const sanitized = new Error(redactText(baseMsg, validSecrets)) as Error & {
+    code?: string | number;
+    stderr?: string;
+    stdout?: string;
+    signal?: string | null;
+  };
+  if (error instanceof Error) {
+    sanitized.name = error.name;
+  }
+  if (raw?.code !== undefined) sanitized.code = raw.code;
+  if (raw?.signal !== undefined) sanitized.signal = raw.signal;
+  if (typeof raw?.stderr === 'string') {
+    sanitized.stderr = redactText(raw.stderr, validSecrets);
+  } else if (Buffer.isBuffer(raw?.stderr)) {
+    sanitized.stderr = redactText(raw.stderr.toString('utf8'), validSecrets);
+  }
+  if (typeof raw?.stdout === 'string') {
+    sanitized.stdout = redactText(raw.stdout, validSecrets);
+  } else if (Buffer.isBuffer(raw?.stdout)) {
+    sanitized.stdout = redactText(raw.stdout.toString('utf8'), validSecrets);
+  }
+  return sanitized;
+}
+
 export async function execGit(
   args: readonly string[],
   options: GitExecOptions & { encoding: 'buffer' },
@@ -164,34 +213,41 @@ export async function execGit(
   options: GitExecOptions = {},
 ): Promise<GitExecResult<string | Buffer>> {
   const fullArgs = [...MANDATORY_GIT_FLAGS, ...args];
-  const env = buildMinimalGitEnv();
+  const baseEnv = buildMinimalGitEnv();
+  const env: NodeJS.ProcessEnv = options.extraEnv
+    ? { ...baseEnv, ...options.extraEnv }
+    : baseEnv;
   const maxBuffer = options.maxBuffer ?? 64 * 1024 * 1024;
-  if (options.encoding === 'buffer') {
+  try {
+    if (options.encoding === 'buffer') {
+      const res = await execFileAsync('git', fullArgs, {
+        cwd: options.cwd,
+        env,
+        signal: options.signal,
+        timeout: options.timeoutMs,
+        maxBuffer,
+        encoding: 'buffer',
+      });
+      return {
+        stdout: res.stdout,
+        stderr: res.stderr.toString('utf8'),
+      };
+    }
     const res = await execFileAsync('git', fullArgs, {
       cwd: options.cwd,
       env,
       signal: options.signal,
       timeout: options.timeoutMs,
       maxBuffer,
-      encoding: 'buffer',
+      encoding: 'utf8',
     });
     return {
       stdout: res.stdout,
-      stderr: res.stderr.toString('utf8'),
+      stderr: res.stderr,
     };
+  } catch (error) {
+    throw sanitizeGitError(error, options.redactSecrets);
   }
-  const res = await execFileAsync('git', fullArgs, {
-    cwd: options.cwd,
-    env,
-    signal: options.signal,
-    timeout: options.timeoutMs,
-    maxBuffer,
-    encoding: 'utf8',
-  });
-  return {
-    stdout: res.stdout,
-    stderr: res.stderr,
-  };
 }
 
 function parseLockPid(raw: string): number | undefined {
@@ -626,6 +682,13 @@ export interface GitRepoCacheOptions {
   probeLockActive?: (lockPath: string) => boolean;
 }
 
+export function normalizeGitErrorSignatureLine(line: string): string {
+  return line.replace(
+    /\bafter\s+\d+(?:\.\d+)?\s*(?:ms|milliseconds?|s|sec|seconds?)\b/gi,
+    'after <duration>',
+  );
+}
+
 export class GitRepoCache {
   readonly cacheRoot: string;
   private readonly onOpsAlert?: OpsAlertCallback;
@@ -658,8 +721,9 @@ export class GitRepoCache {
           ? err.stderr.toString('utf8')
           : err?.message ?? String(error);
     const normalizedLine = stderrText.trim().split('\n')[0] ?? 'unknown_git_error';
+    const signatureLine = normalizeGitErrorSignatureLine(normalizedLine);
     const subcommand = args.find((arg) => !arg.startsWith('-')) ?? 'git';
-    const signature = `${subcommand}:${String(err?.code ?? 'err')}:${normalizedLine}`;
+    const signature = `${subcommand}:${String(err?.code ?? 'err')}:${signatureLine}`;
     const prev = this.errorStreaks.get(projectId);
     const count = prev && prev.signature === signature ? prev.count + 1 : 1;
     this.errorStreaks.set(projectId, { signature, count });
@@ -738,19 +802,59 @@ export class GitRepoCache {
     return bareRepoPath;
   }
 
+  async hasCommit(
+    projectId: string,
+    sha: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const safeId = validateProjectId(projectId);
+    const trimmedSha = sha.trim();
+    if (!/^[0-9a-f]{4,64}$/i.test(trimmedSha)) {
+      return false;
+    }
+    const bareRepoPath = this.getBareRepoPath(safeId);
+    if (!existsSync(join(bareRepoPath, 'HEAD'))) {
+      return false;
+    }
+    try {
+      await execGit(
+        ['--git-dir', bareRepoPath, 'cat-file', '-e', `${trimmedSha}^{commit}`],
+        { signal },
+      );
+      return true;
+    } catch {
+      // Cache miss is expected prior to fetch; never count toward consecutive_git_errors.
+      return false;
+    }
+  }
+
   async fetchRefs(
     projectId: string,
     remoteUrl: string,
     refspecs: readonly string[],
     signal?: AbortSignal,
+    authOptions?: { gitlabReadToken?: string },
   ): Promise<void> {
     const safeId = validateProjectId(projectId);
-    const bareRepoPath = await this.ensureBareRepo(safeId, signal);
-    await this.runProjectGit(
-      safeId,
-      ['--git-dir', bareRepoPath, 'fetch', '--no-tags', '--prune', remoteUrl, ...refspecs],
-      { signal },
-    );
+    const token = authOptions?.gitlabReadToken?.trim();
+    const extraEnv = token
+      ? {
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'http.extraHeader',
+          GIT_CONFIG_VALUE_0: `PRIVATE-TOKEN: ${token}`,
+        }
+      : undefined;
+    const secrets = token ? [token] : undefined;
+    try {
+      const bareRepoPath = await this.ensureBareRepo(safeId, signal);
+      await this.runProjectGit(
+        safeId,
+        ['--git-dir', bareRepoPath, 'fetch', '--no-tags', '--prune', remoteUrl, ...refspecs],
+        { signal, extraEnv, redactSecrets: secrets },
+      );
+    } catch (error) {
+      throw sanitizeGitError(error, secrets);
+    }
   }
 
   async exportSnapshot(
