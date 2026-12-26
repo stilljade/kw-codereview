@@ -1,0 +1,24 @@
+discovery:
+  mode: pull_only
+  poll_interval_sec: 30
+  group_ids: [42]
+ops_group_id: oc_ops
+management_group_id: oc_management
+projects:
+  - project_id: 101
+    publish_mode: preview_only
+    feishu_group_id: oc_team_a
+    reviewer_open_ids: [ou_reviewer_a]
+    fallback_owner_open_id: ou_owner_a
+    quiet_hours: {start: "22:00", end: "09:00"}
+  - project_id: 102
+    publish_mode: preview_only
+    feishu_group_id: oc_team_b
+    reviewer_open_ids: []
+    fallback_owner_open_id: ou_owner_b
+    quiet_hours: {start: "22:00", end: "09:00"}
+groups:
+  oc_team_a:
+    window_minutes: 30
+    max_card_items: 15
+    max_card_bytes: 24000

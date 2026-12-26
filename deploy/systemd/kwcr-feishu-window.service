@@ -1,0 +1,12 @@
+[Unit]
+Description=KW CodeReview feishu-window
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=kwcr
+WorkingDirectory=/opt/kwcr
+# Configure KW_MR_STATE_FILE=/opt/kwcr/state/mr-state.json in /opt/kwcr/.env.feishu (exported by read-only scheduler)
+EnvironmentFile=/opt/kwcr/.env.feishu
+UMask=0077
+ExecStart=/usr/local/bin/node /opt/kwcr/dist/cli/index.js feishu-flush --mode window

@@ -1,0 +1,11 @@
+[Unit]
+Description=KW CodeReview feishu-weekly
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=kwcr
+WorkingDirectory=/opt/kwcr
+EnvironmentFile=/opt/kwcr/.env.feishu
+UMask=0077
+ExecStart=/usr/local/bin/node /opt/kwcr/dist/cli/index.js feishu-flush --mode weekly-report

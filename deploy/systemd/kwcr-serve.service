@@ -1,0 +1,15 @@
+[Unit]
+Description=KW CodeReview serve
+After=network-online.target
+
+[Service]
+Type=simple
+User=kwcr
+WorkingDirectory=/opt/kwcr
+EnvironmentFile=/opt/kwcr/.env.serve
+UMask=0077
+ExecStart=/usr/local/bin/node /opt/kwcr/dist/cli/index.js serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

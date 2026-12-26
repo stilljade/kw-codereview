@@ -1,0 +1,15 @@
+{
+  "accounts": [
+    {
+      "gitlab_username": "example_author",
+      "email": "author@example.invalid",
+      "name": "示例作者",
+      "feishu_open_id": "ou_author_a",
+      "group_ids": ["oc_team_a"]
+    }
+  ],
+  "group_members": {
+    "oc_team_a": ["ou_author_a", "ou_reviewer_a", "ou_owner_a"],
+    "oc_team_b": ["ou_owner_b"]
+  }
+}
