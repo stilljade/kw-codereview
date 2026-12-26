@@ -47,6 +47,7 @@ import {
   type StatsOutputFormat,
 } from '../observability/inspect.js';
 import {
+  buildContextMap,
   computeManifestHash,
   computeSnapshotHash,
   parseRepositoryDiff,
@@ -78,9 +79,17 @@ import {
   type FailOnThreshold,
   type LocalOutputFormat,
 } from '../local/index.js';
+import {
+  formatEvalCaseList,
+  formatEvalReportJson,
+  formatEvalReportMarkdown,
+  loadEvalCases,
+  runEvalSuite,
+} from '../eval/index.js';
 
 export const ALL_SUBCOMMANDS = [
   'check',
+  'eval',
   'serve',
   'gateway',
   'ctl',
@@ -108,6 +117,7 @@ Usage:
 
 Commands:
   check         Zero-config local Git repository CodeReview Agent (DeepSeek-first)
+  eval          Run golden diff benchmark suite (recall, false-positive rate & cost)
   serve         Start MR discovery & orchestration service
   gateway       Start local UDS model billing & whitelist gateway
   ctl           Manage job leases and daily budget circuit breaker
@@ -1059,6 +1069,13 @@ Options:
     return response;
   };
 
+  const contextMap = await buildContextMap({
+    headDir: join(snapshotDir, 'head'),
+    ranges: request.ranges,
+    preloadedDiff,
+    signal,
+  });
+
   const messages = buildInitialReviewMessages({
     targetBranch: request.targetBranch,
     baseSha: request.snapshot.baseSha,
@@ -1068,6 +1085,7 @@ Options:
     lockfilePrechecks: request.lockfilePrechecks,
     trustedRules: request.trustedRules,
     previousUnresolvedFindings: request.previousUnresolvedFindings,
+    contextMap,
     preloadedDiff,
     defaultRulesPath,
     projectRulesPath,
@@ -2087,6 +2105,173 @@ Environment variables (CLI --api-key is strictly forbidden):
   return resolveLocalCheckExitCode(result, failOn);
 }
 
+async function handleEval(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      cases: { type: 'string' },
+      case: { type: 'string' },
+      list: { type: 'boolean' },
+      model: { type: 'string' },
+      'base-url': { type: 'string' },
+      'env-file': { type: 'string' },
+      'price-table': { type: 'string' },
+      rules: { type: 'string' },
+      'no-skeptic': { type: 'boolean' },
+      'reasoning-effort': { type: 'string' },
+      thinking: { type: 'string' },
+      'max-cost-usd': { type: 'string' },
+      format: { type: 'string' },
+      out: { type: 'string' },
+      'fx-usd-to-cny': { type: 'string' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr eval [options]
+
+Run the golden diff benchmark suite (true-positive recall, false-positive trap resistance & cost).
+
+Options:
+  --cases <dir>                      Custom eval cases directory (default: built-in evals/cases)
+  --case <id[,id2]>                  Filter specific case ID(s) separated by commas
+  --list                             List all matching eval cases offline (0-Token, no API key required)
+  --model <name>                     Model identifier (default: KW_MODEL / DEEPSEEK_MODEL / deepseek-chat)
+  --base-url <url>                   OpenAI-compatible base URL (default: https://api.deepseek.com)
+  --env-file <path>                  Load API key / defaults from explicit env file (also auto-loads ~/.kwcr.env)
+  --price-table <path>               Optional custom price-table JSON path
+  --rules <path>                     Optional global review rules Markdown path
+  --no-skeptic                       Skip P0 skeptic counter-proof verification pass
+  --reasoning-effort <level>         Optional reasoning_effort: low | medium | high | max
+  --thinking <state>                 Optional thinking mode: enabled | disabled
+  --max-cost-usd <usd>               Per-case USD budget cap (default: 5)
+  --format <markdown|json>           Terminal & --out output format (default: markdown)
+  --out <file>                       Atomically write benchmark report to file (mode 0600)
+  --fx-usd-to-cny <rate>             Optional USD-to-CNY exchange rate for cost display
+  -h, --help                         Show this help message
+
+Environment variables (CLI --api-key is strictly forbidden):
+  KW_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY       Model API key (required unless --list)
+  KW_BASE_URL / DEEPSEEK_BASE_URL / OPENAI_BASE_URL    Upstream API base URL
+  KW_MODEL / DEEPSEEK_MODEL                            Default model identifier`);
+    return EXIT_CODES.completed;
+  }
+
+  const formatRaw = values.format?.trim() || 'markdown';
+  if (formatRaw !== 'markdown' && formatRaw !== 'json') {
+    err('--format must be markdown or json');
+    return EXIT_CODES.failed;
+  }
+  const format = formatRaw as LocalOutputFormat;
+
+  if (values.list) {
+    const cases = loadEvalCases(values.cases, values.case);
+    out(formatEvalCaseList(cases, format).trimEnd());
+    return EXIT_CODES.completed;
+  }
+
+  let reasoningEffort: 'low' | 'medium' | 'high' | 'max' | undefined;
+  if (values['reasoning-effort'] !== undefined) {
+    const effort = values['reasoning-effort'].trim();
+    if (effort !== 'low' && effort !== 'medium' && effort !== 'high' && effort !== 'max') {
+      err('--reasoning-effort must be low, medium, high, or max');
+      return EXIT_CODES.failed;
+    }
+    reasoningEffort = effort;
+  }
+
+  let thinking: 'enabled' | 'disabled' | undefined;
+  if (values.thinking !== undefined) {
+    const t = values.thinking.trim();
+    if (t !== 'enabled' && t !== 'disabled') {
+      err('--thinking must be enabled or disabled');
+      return EXIT_CODES.failed;
+    }
+    thinking = t;
+  }
+
+  let maxCostUsd: number | undefined;
+  if (values['max-cost-usd'] !== undefined) {
+    maxCostUsd = Number(values['max-cost-usd'].trim());
+    if (!Number.isFinite(maxCostUsd) || maxCostUsd <= 0) {
+      err('--max-cost-usd must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  let fxUsdToCny: number | undefined;
+  if (values['fx-usd-to-cny'] !== undefined) {
+    fxUsdToCny = Number(values['fx-usd-to-cny'].trim());
+    if (!Number.isFinite(fxUsdToCny) || fxUsdToCny <= 0) {
+      err('--fx-usd-to-cny must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  const hasExternalSignal = Boolean(signal);
+  const localAbortController = hasExternalSignal ? undefined : new AbortController();
+  const effectiveSignal = signal ?? localAbortController!.signal;
+  const onLocalTerminate = (sig: 'SIGINT' | 'SIGTERM') => {
+    localAbortController?.abort(new Error(`Received ${sig}`));
+  };
+  const onLocalSigint = () => onLocalTerminate('SIGINT');
+  const onLocalSigterm = () => onLocalTerminate('SIGTERM');
+  if (!hasExternalSignal) {
+    process.once('SIGINT', onLocalSigint);
+    process.once('SIGTERM', onLocalSigterm);
+  }
+
+  let report;
+  try {
+    report = await runEvalSuite({
+      casesDir: values.cases,
+      caseFilter: values.case,
+      model: values.model,
+      baseUrl: values['base-url'],
+      envFile: values['env-file'],
+      priceTablePath: values['price-table'],
+      rulesPath: values.rules,
+      noSkeptic: Boolean(values['no-skeptic']),
+      reasoningEffort,
+      thinking,
+      maxCostUsd,
+      format,
+      outPath: values.out,
+      fxUsdToCny,
+      env,
+      signal: effectiveSignal,
+      fetchImpl,
+    });
+  } finally {
+    if (!hasExternalSignal) {
+      process.off('SIGINT', onLocalSigint);
+      process.off('SIGTERM', onLocalSigterm);
+    }
+  }
+
+  if (format === 'json') {
+    out(formatEvalReportJson(report).trimEnd());
+  } else {
+    out(formatEvalReportMarkdown(report).trimEnd());
+  }
+
+  if (report.aborted) {
+    return EXIT_CODES.canceled;
+  }
+  return report.summary.failedCases.length === 0 && report.summary.incompleteCases === 0
+    ? EXIT_CODES.completed
+    : 1;
+}
+
 export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
   const out = io.stdout ?? ((text: string) => console.log(text));
   const err = io.stderr ?? ((text: string) => console.error(text));
@@ -2102,6 +2287,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
     switch (first) {
       case 'check':
         return await handleCheck(rest, env, out, err, io.signal, io.fetchImpl);
+      case 'eval':
+        return await handleEval(rest, env, out, err, io.signal, io.fetchImpl);
       case 'gateway':
         return await handleGateway(rest, env, out, err, io.signal);
       case 'feishu-flush':
@@ -2143,13 +2330,33 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
-  runCli(process.argv.slice(2)).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (error) => {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exitCode = EXIT_CODES.failed;
-    },
-  );
+  const controller = new AbortController();
+  let signalCount = 0;
+  const handleProcessSignal = (sig: 'SIGINT' | 'SIGTERM') => {
+    signalCount += 1;
+    if (signalCount === 1) {
+      controller.abort(new Error(`Received ${sig}`));
+      return;
+    }
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  const onSigint = () => handleProcessSignal('SIGINT');
+  const onSigterm = () => handleProcessSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+
+  runCli(process.argv.slice(2), { signal: controller.signal })
+    .then(
+      (code) => {
+        process.exitCode = code;
+      },
+      (error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = EXIT_CODES.failed;
+      },
+    )
+    .finally(() => {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+    });
 }

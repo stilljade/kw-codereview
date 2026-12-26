@@ -1,0 +1,31 @@
+{
+  "id": "tp-06-timeout-and-resource-leak",
+  "title": "外部供应商目录同步 fetch 无超时且异常分支未释放互斥锁与文件句柄",
+  "category": "external_io_timeout",
+  "expectation": "true_positive",
+  "description": "定时同步任务先获取分布式/进程内互斥锁并打开本地临时文件句柄，随后直接调用无 AbortSignal 超时的 fetch 且未使用 try/finally 释放文件句柄与锁；一旦上游响应挂起或返回非 200 抛错，将造成句柄泄漏与同步锁永久死锁。",
+  "expectedPath": "src/sync/partner-sync.ts",
+  "minSeverity": "P1",
+  "expectedKeywords": [
+    "超时",
+    "未释放",
+    "资源泄漏",
+    "句柄泄漏",
+    "锁泄漏",
+    "死锁",
+    "finally",
+    "AbortSignal",
+    "timeout",
+    "resource leak",
+    "deadlock",
+    "lock leak"
+  ],
+  "filesBase": {
+    "src/sync/partner-sync.ts": "import { open } from 'node:fs/promises';\n\nexport interface SyncLock {\n  acquireLock(key: string): Promise<void>;\n  releaseLock(key: string): Promise<void>;\n}\n\nexport async function syncPartnerCatalog(\n  lock: SyncLock,\n  feedUrl: string,\n  stagingFilePath: string,\n): Promise<number> {\n  await lock.acquireLock('partner-catalog');\n  const handle = await open(stagingFilePath, 'w');\n  try {\n    const res = await fetch(feedUrl, { signal: AbortSignal.timeout(10_000) });\n    if (!res.ok) {\n      throw new Error(`Partner feed HTTP ${res.status}`);\n    }\n    const payload = await res.text();\n    await handle.writeFile(payload, 'utf8');\n    return payload.length;\n  } finally {\n    await handle.close();\n    await lock.releaseLock('partner-catalog');\n  }\n}\n",
+    "src/jobs/cron-worker.ts": "import { syncPartnerCatalog, type SyncLock } from '../sync/partner-sync.js';\n\nexport async function runHourlyPartnerJob(lock: SyncLock) {\n  return await syncPartnerCatalog(lock, 'https://partner.example.org/catalog.json', '/tmp/partner-staging.json');\n}\n"
+  },
+  "filesHead": {
+    "src/sync/partner-sync.ts": "import { open } from 'node:fs/promises';\n\nexport interface SyncLock {\n  acquireLock(key: string): Promise<void>;\n  releaseLock(key: string): Promise<void>;\n}\n\nexport async function syncPartnerCatalog(\n  lock: SyncLock,\n  feedUrl: string,\n  stagingFilePath: string,\n): Promise<number> {\n  await lock.acquireLock('partner-catalog');\n  const handle = await open(stagingFilePath, 'w');\n  const res = await fetch(feedUrl);\n  if (!res.ok) {\n    throw new Error(`Partner feed HTTP ${res.status}`);\n  }\n  const payload = await res.text();\n  await handle.writeFile(payload, 'utf8');\n  await handle.close();\n  await lock.releaseLock('partner-catalog');\n  return payload.length;\n}\n",
+    "src/jobs/cron-worker.ts": "import { syncPartnerCatalog, type SyncLock } from '../sync/partner-sync.js';\n\nexport async function runHourlyPartnerJob(lock: SyncLock) {\n  return await syncPartnerCatalog(lock, 'https://partner.example.org/catalog.json', '/tmp/partner-staging.json');\n}\n"
+  }
+}

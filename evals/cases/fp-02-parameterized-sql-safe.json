@@ -1,0 +1,16 @@
+{
+  "id": "fp-02-parameterized-sql-safe",
+  "title": "审计日志动态排序经过常量字典白名单映射且过滤条件使用 ? 参数化绑定",
+  "category": "sql_data_integrity",
+  "expectation": "false_positive_trap",
+  "description": "审计日志查询虽然使用了模板字符串组装 ORDER BY 列名与排序方向，但列名与方向均严格通过 Object.hasOwn 常量白名单映射为硬编码标识符，所有用户输入值均走 ? 参数化绑定且带有 [1, 100] 的 LIMIT 钳制。",
+  "trapReason": "ORDER BY 子句仅拼接 ALLOWED_SORT_COLUMNS 静态白名单常量与固定的 ASC/DESC，tenantId/actionType/limit 全部采用 ? 参数化占位符绑定并强制上限 100 条，完全免疫 SQL 注入与全表拉取。",
+  "filesBase": {
+    "src/repos/audit-log-repo.ts": "export interface PreparedDb {\n  prepare(sql: string): { all(...params: unknown[]): unknown[] };\n}\n\nexport function queryTenantAuditLogs(db: PreparedDb, tenantId: string): unknown[] {\n  return db\n    .prepare('SELECT id, actor_id, action_type, created_at FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 50')\n    .all(tenantId);\n}\n",
+    "src/routes/audit-logs-api.ts": "import { queryTenantAuditLogs, type PreparedDb } from '../repos/audit-log-repo.js';\n\nexport function handleListAuditLogs(db: PreparedDb, tenantId: string) {\n  return queryTenantAuditLogs(db, tenantId);\n}\n"
+  },
+  "filesHead": {
+    "src/repos/audit-log-repo.ts": "export interface PreparedDb {\n  prepare(sql: string): { all(...params: unknown[]): unknown[] };\n}\n\nconst ALLOWED_SORT_COLUMNS: Readonly<Record<string, string>> = {\n  createdAt: 'created_at',\n  actorId: 'actor_id',\n  actionType: 'action_type',\n};\n\nexport function queryTenantAuditLogs(\n  db: PreparedDb,\n  tenantId: string,\n  options: { actionType?: string; sortBy?: string; sortDir?: string; limit?: number } = {},\n): unknown[] {\n  const sortKey = options.sortBy && Object.hasOwn(ALLOWED_SORT_COLUMNS, options.sortBy)\n    ? ALLOWED_SORT_COLUMNS[options.sortBy]!\n    : 'created_at';\n  const direction = options.sortDir === 'asc' ? 'ASC' : 'DESC';\n  const safeLimit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)));\n\n  if (options.actionType) {\n    const sql = `SELECT id, actor_id, action_type, created_at FROM audit_logs WHERE tenant_id = ? AND action_type = ? ORDER BY ${sortKey} ${direction} LIMIT ?`;\n    return db.prepare(sql).all(tenantId, options.actionType, safeLimit);\n  }\n  const sql = `SELECT id, actor_id, action_type, created_at FROM audit_logs WHERE tenant_id = ? ORDER BY ${sortKey} ${direction} LIMIT ?`;\n  return db.prepare(sql).all(tenantId, safeLimit);\n}\n",
+    "src/routes/audit-logs-api.ts": "import { queryTenantAuditLogs, type PreparedDb } from '../repos/audit-log-repo.js';\n\nexport function handleListAuditLogs(\n  db: PreparedDb,\n  tenantId: string,\n  query: { actionType?: string; sortBy?: string; sortDir?: string; limit?: number },\n) {\n  return queryTenantAuditLogs(db, tenantId, query);\n}\n"
+  }
+}

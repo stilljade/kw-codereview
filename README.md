@@ -50,15 +50,33 @@ kwcr inspect --stats --db ./state/local-reviews.sqlite
 
 若目标仓库根目录存在 `.kwcr-rules.md` 或 `.kwcr/rules.md`（需包含非空 `## Do-Not-Flag` 章节且不得削弱全局安全底线），`kwcr check` 会自动校验并叠加项目级规则；若校验不通过则给出告警并安全回退至全局默认规则。
 
+### 3. 审查大脑特性：0-Token 桌面地图、团队直觉模板与黄金评测集
+
+- **0-Token 桌面地图（上下文预取 + 业务风险分级探针）**：在本地 `kwcr check` / `kwcr eval` 与生产 `kwcr review` 执行入口零模型调用单次完成两项静态预取——（1）从被改动的业务源码提取具名函数/类/方法（支持 TS/JS、Python、Go、Java/Kotlin/Swift）并有界检索跨文件调用点（即时截断防 OOM），经 `<untrusted_data type="context_map">` 安全转义注入首轮上下文，引导模型按「扶水杯协议」先查上游中间件/白名单/唯一约束防护再下结论；（2）对鉴权、计费账务、SQL 数据完整性、并发幂等、外部 I/O 超时、凭据与注入 6 类线上盲区自动生成确定性业务风险探针（`biz-risk-*`，`risk: "normal"`）纳入 `manifestHash`（确定性供应链异常如 lockfile 保持 `risk: "high"` 受 Verifier 强制 closure 硬门禁约束）。
+- **`.kwcr-rules.md` 团队专属直觉模板**：可直接将 `config/project-rules.md.example` 复制到任意业务仓库根目录并命名为 `.kwcr-rules.md`（仅保留 `## 本项目线上必查红线` 与 `## Do-Not-Flag 负面清单` 两栏），沉淀团队特有的领域红线与防误报边界：
+  ```sh
+  cp config/project-rules.md.example /path/to/your-repo/.kwcr-rules.md
+  ```
+- **12 例黄金 Diff 评测集（`kwcr eval`）**：内置 6 例真实线上盲区缺陷（`true_positive`）+ 6 例反证防误报陷阱（`false_positive_trap`），隔离 Git 元数据与工作目录，端到端量化评测召回率（Recall）、陷阱误报率（False Positive Rate）、发现级精确率（Finding Precision，计入额外确认误报 Spurious Findings）、用例级精确率（Case Precision）、未完成用例数（Incomplete，`PARTIAL`/`FAILED`/`CANCELED` 严禁通过）、Verifier 核验通过率与单题 Token 成本：
+  ```sh
+  # 0-Token 离线列出全部 12 个黄金评测用例（无需 API Key）
+  kwcr eval --list
+
+  # 运行完整 12 例黄金评测集并导出 0600 成绩单
+  kwcr eval --out ./eval-report.md
+  kwcr eval --case tp-01-concurrency-double-spend,fp-01-upstream-auth-middleware --format json --out ./eval-subset.json
+  ```
+
 ---
 
-## 一等 CLI 子命令总览（11 个）
+## 一等 CLI 子命令总览（12 个）
 
 所有子命令均支持 `--help` 查看详细参数与环境变量约定：
 
 | 子命令 | 定位与职责 |
 | :--- | :--- |
-| `kwcr check` | **本机零配置一等审查入口（DeepSeek 优先）**：对本地任意 Git 仓库执行 100% 零污染只读快照、进程内临时 UDS 网关计费、工具取证、P0 怀疑论复核与锚点核验，输出 Markdown / JSON 报告 |
+| `kwcr check` | **本机零配置一等审查入口（DeepSeek 优先）**：对本地任意 Git 仓库执行 100% 零污染只读快照、0-Token 桌面地图预取、进程内临时 UDS 网关计费、工具取证、P0 怀疑论复核与锚点核验，输出 Markdown / JSON 报告 |
+| `kwcr eval` | **黄金 Diff 评测集基准入口**：对内置（或自定义）12 例真阳性与反证陷阱用例运行端到端隔离 Git 审查，输出召回率、误报率、精确率、核验率与成本成绩单（`--list` 无需 API Key） |
 | `kwcr serve` | 控制面编排服务：MR 发现（`pull_only` / `webhook` / `webhook_with_fallback` / `hybrid`）、规则加载、两阶段公平调度、Path A UDS 单写服务与可选只读 `/dashboard` 挂载（支持 `--once` 单轮巡检） |
 | `kwcr gateway` | 本地 UDS 模型计费与白名单网关：独占 `DEEPSEEK_API_KEY`，校验租约、预算、全机日预算熔断并签发权威回执 |
 | `kwcr ctl` | 运维控制工具：管理 SQLite/Gateway 任务租约（`lease --acquire` / `--revoke`）及全机日预算手动熔断与提额恢复（`pause` / `resume`） |
@@ -97,7 +115,7 @@ node --import tsx --test tests/fault-injection/discovery-and-commands.test.ts te
 
 | 进程 / 子命令 | 允许持有的核心凭据 | 严格禁止持有的凭据 / 参数 |
 | :--- | :--- | :--- |
-| `kwcr check` | `KW_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`（由进程内隔离 UDS 网关持有，审查循环仅持短生命周期 `taskToken`） | 严禁 CLI `--api-key` 明文传参；无需任何 GitLab / 飞书凭据 |
+| `kwcr check` / `kwcr eval` | `KW_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`（由进程内隔离 UDS 网关持有，审查循环仅持短生命周期 `taskToken`；`kwcr eval --list` 零凭据运行） | 严禁 CLI `--api-key` 明文传参；无需任何 GitLab / 飞书凭据 |
 | `kwcr serve` | `GITLAB_READ_TOKEN`、（按模式）`KW_WEBHOOK_SECRET`、`KW_INTERNAL_AUTH_SECRET`、（按需）独立 `KW_DASHBOARD_AUTH_TOKEN` | `DEEPSEEK_API_KEY`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |
 | `kwcr gateway` | `DEEPSEEK_API_KEY`、`KW_GATEWAY_ADMIN_TOKEN` | `GITLAB_READ_TOKEN`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |
 | `kwcr review` / `kwcr verify` | 仅短生命周期 `KW_TASK_TOKEN`（`review`）/ 零凭据（`verify`） | `DEEPSEEK_API_KEY`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |

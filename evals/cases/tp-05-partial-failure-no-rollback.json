@@ -1,0 +1,31 @@
+{
+  "id": "tp-05-partial-failure-no-rollback",
+  "title": "下单先持久化扣减库存再调用外部支付网关失败无回滚补偿导致库存永久泄漏",
+  "category": "partial_failure_state",
+  "expectation": "true_positive",
+  "description": "结账流程先独立落库扣减真实库存，随后调用外部支付网关扣款；当支付接口超时、拒付或抛错时直接向上抛出异常，未归还已扣减库存也无补偿任务，造成半失败脏状态与库存枯竭。",
+  "expectedPath": "src/checkout/fulfill-order.ts",
+  "minSeverity": "P1",
+  "expectedKeywords": [
+    "回滚",
+    "补偿",
+    "冲正",
+    "半失败",
+    "部分失败",
+    "脏状态",
+    "库存泄漏",
+    "归还库存",
+    "rollback",
+    "compensat",
+    "partial failure",
+    "inconsistent state"
+  ],
+  "filesBase": {
+    "src/checkout/fulfill-order.ts": "export interface InventoryService {\n  deductStockCommitted(skuId: string, qty: number): Promise<boolean>;\n  restoreStockCommitted(skuId: string, qty: number): Promise<void>;\n}\n\nexport interface PaymentGateway {\n  chargeCard(userId: string, amountCents: number, idempotencyKey: string): Promise<{ transactionId: string }>;\n}\n\nexport async function checkoutAndCharge(\n  inventory: InventoryService,\n  gateway: PaymentGateway,\n  input: { userId: string; skuId: string; qty: number; amountCents: number; idempotencyKey: string },\n) {\n  const deducted = await inventory.deductStockCommitted(input.skuId, input.qty);\n  if (!deducted) {\n    throw new Error('OUT_OF_STOCK');\n  }\n  try {\n    const payment = await gateway.chargeCard(input.userId, input.amountCents, input.idempotencyKey);\n    return { ok: true, transactionId: payment.transactionId };\n  } catch (error) {\n    await inventory.restoreStockCommitted(input.skuId, input.qty);\n    throw error;\n  }\n}\n",
+    "src/routes/checkout-api.ts": "import { checkoutAndCharge, type InventoryService, type PaymentGateway } from '../checkout/fulfill-order.js';\n\nexport async function postCheckout(\n  inventory: InventoryService,\n  gateway: PaymentGateway,\n  body: { userId: string; skuId: string; qty: number; amountCents: number; idempotencyKey: string },\n) {\n  return await checkoutAndCharge(inventory, gateway, body);\n}\n"
+  },
+  "filesHead": {
+    "src/checkout/fulfill-order.ts": "export interface InventoryService {\n  deductStockCommitted(skuId: string, qty: number): Promise<boolean>;\n  restoreStockCommitted(skuId: string, qty: number): Promise<void>;\n}\n\nexport interface PaymentGateway {\n  chargeCard(userId: string, amountCents: number, idempotencyKey: string): Promise<{ transactionId: string }>;\n}\n\nexport async function checkoutAndCharge(\n  inventory: InventoryService,\n  gateway: PaymentGateway,\n  input: { userId: string; skuId: string; qty: number; amountCents: number; idempotencyKey: string },\n) {\n  const deducted = await inventory.deductStockCommitted(input.skuId, input.qty);\n  if (!deducted) {\n    throw new Error('OUT_OF_STOCK');\n  }\n  const payment = await gateway.chargeCard(\n    input.userId,\n    input.amountCents,\n    input.idempotencyKey,\n  );\n  if (!payment.transactionId) {\n    throw new Error('PAYMENT_DECLINED');\n  }\n  return { ok: true, transactionId: payment.transactionId };\n}\n",
+    "src/routes/checkout-api.ts": "import { checkoutAndCharge, type InventoryService, type PaymentGateway } from '../checkout/fulfill-order.js';\n\nexport async function postCheckout(\n  inventory: InventoryService,\n  gateway: PaymentGateway,\n  body: { userId: string; skuId: string; qty: number; amountCents: number; idempotencyKey: string },\n) {\n  return await checkoutAndCharge(inventory, gateway, body);\n}\n"
+  }
+}

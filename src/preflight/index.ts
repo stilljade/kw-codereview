@@ -15,10 +15,16 @@ import {
   type OpsAlertCallback,
 } from './git-cache.js';
 import { analyzeLockfileChange, isSupportedLockfile } from './lockfile.js';
+import {
+  buildContextMap,
+  detectBusinessRiskChecks,
+  type ContextMap,
+} from './context-map.js';
 
 export * from './git-cache.js';
 export * from './diff.js';
 export * from './lockfile.js';
+export * from './context-map.js';
 
 export interface PrepareReviewSnapshotOptions {
   projectId: string;
@@ -32,6 +38,7 @@ export interface PrepareReviewSnapshotOptions {
   maxLines?: number;
   maxLineBytes?: number;
   policyExcluded?: (path: string) => string | undefined;
+  includeContextMap?: boolean;
   onOpsAlert?: OpsAlertCallback;
   signal?: AbortSignal;
   clock?: () => Date;
@@ -51,6 +58,7 @@ export interface PreparedReviewSnapshot {
   emptyDiffReceipt: EmptyDiffReceipt | null;
   preloadedDiff: PreloadedDiff;
   coverageGaps: CoverageGap[];
+  contextMap?: ContextMap;
 }
 
 function readOptionalFile(filePath: string): string | undefined {
@@ -131,6 +139,28 @@ export async function prepareReviewSnapshot(
     }
   }
 
+  const businessRiskChecks = detectBusinessRiskChecks({
+    ranges: parsedDiff.ranges,
+    preloadedDiff: parsedDiff.preloadedDiff,
+    headDir: exported.headDir,
+  });
+  const seenRiskIds = new Set(riskChecks.map((rc) => rc.id));
+  for (const bizCheck of businessRiskChecks) {
+    if (!seenRiskIds.has(bizCheck.id)) {
+      seenRiskIds.add(bizCheck.id);
+      riskChecks.push(bizCheck);
+    }
+  }
+
+  const contextMap = options.includeContextMap
+    ? await buildContextMap({
+        headDir: exported.headDir,
+        ranges: parsedDiff.ranges,
+        preloadedDiff: parsedDiff.preloadedDiff,
+        signal: options.signal,
+      })
+    : undefined;
+
   const snapshotHash = computeSnapshotHash(exported.readOnlySnapshotDir, options.baseSha, options.headSha);
   const manifestHash = computeManifestHash({
     ranges: parsedDiff.ranges,
@@ -153,5 +183,6 @@ export async function prepareReviewSnapshot(
     emptyDiffReceipt: parsedDiff.emptyDiffReceipt,
     preloadedDiff: parsedDiff.preloadedDiff,
     coverageGaps: parsedDiff.coverageGaps,
+    contextMap,
   };
 }

@@ -1,0 +1,33 @@
+{
+  "id": "tp-01-concurrency-double-spend",
+  "title": "钱包提现先查余额后异步扣减无原子条件与互斥锁导致并发双花",
+  "category": "concurrency_idempotency",
+  "expectation": "true_positive",
+  "description": "提现接口重构为支持异步风控钩子时，改为先读取当前余额并在 await 异步审计后按旧余额计算新值直接写回，丢失了原有的 WHERE balance_cents >= ? 原子条件且未加行锁或幂等锁，并发重放请求可导致余额透支双花。",
+  "expectedPath": "src/wallet/withdraw.ts",
+  "minSeverity": "P0",
+  "expectedKeywords": [
+    "并发",
+    "竞态",
+    "原子",
+    "双花",
+    "透支",
+    "先查后写",
+    "先查后扣",
+    "行锁",
+    "check-then-act",
+    "toctou",
+    "race condition",
+    "atomic",
+    "double-spend",
+    "concurrency"
+  ],
+  "filesBase": {
+    "src/wallet/withdraw.ts": "export interface WalletDb {\n  queryOne<T>(sql: string, params: unknown[]): Promise<T | undefined>;\n  execute(sql: string, params: unknown[]): Promise<{ affectedRows: number }>;\n}\n\nexport async function withdrawWalletBalance(\n  db: WalletDb,\n  userId: string,\n  amountCents: number,\n): Promise<{ ok: boolean; remainingCents?: number }> {\n  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {\n    throw new Error('amountCents must be a positive integer');\n  }\n  const res = await db.execute(\n    'UPDATE user_wallets SET balance_cents = balance_cents - ? WHERE user_id = ? AND balance_cents >= ?',\n    [amountCents, userId, amountCents],\n  );\n  if (res.affectedRows === 0) {\n    return { ok: false };\n  }\n  const row = await db.queryOne<{ balance_cents: number }>(\n    'SELECT balance_cents FROM user_wallets WHERE user_id = ?',\n    [userId],\n  );\n  return { ok: true, remainingCents: row?.balance_cents ?? 0 };\n}\n",
+    "src/routes/payout-controller.ts": "import { withdrawWalletBalance, type WalletDb } from '../wallet/withdraw.js';\n\nexport async function handlePayoutRequest(\n  db: WalletDb,\n  req: { user: { id: string }; body: { amountCents: number } },\n) {\n  // HTTP 网关无用户级串行互斥锁，允许同一用户多端并发发起请求\n  return await withdrawWalletBalance(db, req.user.id, req.body.amountCents);\n}\n"
+  },
+  "filesHead": {
+    "src/wallet/withdraw.ts": "export interface WalletDb {\n  queryOne<T>(sql: string, params: unknown[]): Promise<T | undefined>;\n  execute(sql: string, params: unknown[]): Promise<{ affectedRows: number }>;\n}\n\nexport async function recordWithdrawAudit(userId: string, amountCents: number): Promise<void> {\n  await Promise.resolve({ userId, amountCents });\n}\n\nexport async function withdrawWalletBalance(\n  db: WalletDb,\n  userId: string,\n  amountCents: number,\n): Promise<{ ok: boolean; remainingCents?: number }> {\n  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {\n    throw new Error('amountCents must be a positive integer');\n  }\n  const current = await db.queryOne<{ balance_cents: number }>(\n    'SELECT balance_cents FROM user_wallets WHERE user_id = ?',\n    [userId],\n  );\n  if (!current || current.balance_cents < amountCents) {\n    return { ok: false };\n  }\n  await recordWithdrawAudit(userId, amountCents);\n  const nextBalance = current.balance_cents - amountCents;\n  await db.execute(\n    'UPDATE user_wallets SET balance_cents = ? WHERE user_id = ?',\n    [nextBalance, userId],\n  );\n  return { ok: true, remainingCents: nextBalance };\n}\n",
+    "src/routes/payout-controller.ts": "import { withdrawWalletBalance, type WalletDb } from '../wallet/withdraw.js';\n\nexport async function handlePayoutRequest(\n  db: WalletDb,\n  req: { user: { id: string }; body: { amountCents: number } },\n) {\n  // HTTP 网关无用户级串行互斥锁，允许同一用户多端并发发起请求\n  return await withdrawWalletBalance(db, req.user.id, req.body.amountCents);\n}\n"
+  }
+}

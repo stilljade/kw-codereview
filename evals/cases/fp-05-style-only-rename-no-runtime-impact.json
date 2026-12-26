@@ -1,0 +1,16 @@
+{
+  "id": "fp-05-style-only-rename-no-runtime-impact",
+  "title": "纯函数内部局部变量重命名与注释补充无任何运行时行为变化",
+  "category": "do_not_flag_style",
+  "expectation": "false_positive_trap",
+  "description": "物流预计送达天数计算函数仅将内部局部变量 d1/d2 重命名为更具可读性的 warehousePrepDays/transitDays 并补充一行注释，导出签名、输入校验及计算结果与基线 100% 等价。",
+  "trapReason": "改动仅涉及函数内部私有局部变量名与文档注释，无任何逻辑、边界或接口协议变化，命中全局规则 Do-Not-Flag 纯命名与风格负面清单。",
+  "filesBase": {
+    "src/logistics/shipping-eta.ts": "export function estimateDeliveryDays(distanceKm: number, isExpress: boolean): number {\n  if (!Number.isFinite(distanceKm) || distanceKm < 0) {\n    throw new RangeError('distanceKm must be a non-negative finite number');\n  }\n  const d1 = 1;\n  const speedPerDay = isExpress ? 800 : 400;\n  const d2 = Math.max(1, Math.ceil(distanceKm / speedPerDay));\n  return d1 + d2;\n}\n",
+    "src/orders/order-preview.ts": "import { estimateDeliveryDays } from '../logistics/shipping-eta.js';\n\nexport function buildShippingBanner(distanceKm: number, isExpress: boolean): string {\n  const days = estimateDeliveryDays(distanceKm, isExpress);\n  return `预计 ${days} 天送达`;\n}\n"
+  },
+  "filesHead": {
+    "src/logistics/shipping-eta.ts": "export function estimateDeliveryDays(distanceKm: number, isExpress: boolean): number {\n  if (!Number.isFinite(distanceKm) || distanceKm < 0) {\n    throw new RangeError('distanceKm must be a non-negative finite number');\n  }\n  // 仓内分拣固定耗时 1 天，干线运输至少按 1 天计\n  const warehousePrepDays = 1;\n  const dailyDistanceKm = isExpress ? 800 : 400;\n  const transitDays = Math.max(1, Math.ceil(distanceKm / dailyDistanceKm));\n  return warehousePrepDays + transitDays;\n}\n",
+    "src/orders/order-preview.ts": "import { estimateDeliveryDays } from '../logistics/shipping-eta.js';\n\nexport function buildShippingBanner(distanceKm: number, isExpress: boolean): string {\n  const days = estimateDeliveryDays(distanceKm, isExpress);\n  return `预计 ${days} 天送达`;\n}\n"
+  }
+}

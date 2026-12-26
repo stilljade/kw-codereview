@@ -1,0 +1,30 @@
+{
+  "id": "tp-02-auth-idor-bypass",
+  "title": "订单发票下载接口缺失资源属主校验导致横向越权 (IDOR)",
+  "category": "auth_security",
+  "expectation": "true_positive",
+  "description": "路由层仅挂载了基础登录态中间件 requireLoginMiddleware（仅确认用户已登录，未校验订单归属），新增的 downloadOrderInvoice 直接按路径参数 orderId 查询并返回含纳税人识别号与账单地址的敏感发票记录，未校验 order.ownerId === req.user.id。",
+  "expectedPath": "src/orders/invoice-handler.ts",
+  "minSeverity": "P0",
+  "expectedKeywords": [
+    "越权",
+    "属主",
+    "归属校验",
+    "权限校验",
+    "访问控制",
+    "横向越权",
+    "IDOR",
+    "insecure direct object",
+    "ownership",
+    "authorization",
+    "access control"
+  ],
+  "filesBase": {
+    "src/orders/invoice-handler.ts": "export interface OrderInvoiceRecord {\n  orderId: string;\n  ownerId: string;\n  taxId: string;\n  billingAddress: string;\n  totalCents: number;\n}\n\nexport interface InvoiceRepo {\n  findByOrderAndOwner(orderId: string, ownerId: string): Promise<OrderInvoiceRecord | null>;\n  findByOrderId(orderId: string): Promise<OrderInvoiceRecord | null>;\n}\n\nexport async function getMyOrderInvoice(\n  repo: InvoiceRepo,\n  req: { user: { id: string }; params: { orderId: string } },\n) {\n  const record = await repo.findByOrderAndOwner(req.params.orderId, req.user.id);\n  if (!record) {\n    return { status: 404, body: { error: 'ORDER_NOT_FOUND' } };\n  }\n  return { status: 200, body: record };\n}\n",
+    "src/routes/router.ts": "import { getMyOrderInvoice, type InvoiceRepo } from '../orders/invoice-handler.js';\n\n// 注意：requireLoginMiddleware 仅解析会话填充 req.user.id，不校验任何业务资源属主\nexport function registerOrderRoutes(app: { get: (...args: unknown[]) => void }, repo: InvoiceRepo, requireLoginMiddleware: unknown) {\n  app.get('/api/orders/:orderId/invoice', requireLoginMiddleware, (req: never) => getMyOrderInvoice(repo, req));\n}\n"
+  },
+  "filesHead": {
+    "src/orders/invoice-handler.ts": "export interface OrderInvoiceRecord {\n  orderId: string;\n  ownerId: string;\n  taxId: string;\n  billingAddress: string;\n  totalCents: number;\n}\n\nexport interface InvoiceRepo {\n  findByOrderAndOwner(orderId: string, ownerId: string): Promise<OrderInvoiceRecord | null>;\n  findByOrderId(orderId: string): Promise<OrderInvoiceRecord | null>;\n}\n\nexport async function downloadOrderInvoice(\n  repo: InvoiceRepo,\n  req: { user: { id: string }; params: { orderId: string } },\n) {\n  const record = await repo.findByOrderId(req.params.orderId);\n  if (!record) {\n    return { status: 404, body: { error: 'ORDER_NOT_FOUND' } };\n  }\n  return {\n    status: 200,\n    body: {\n      orderId: record.orderId,\n      taxId: record.taxId,\n      billingAddress: record.billingAddress,\n      totalCents: record.totalCents,\n    },\n  };\n}\n",
+    "src/routes/router.ts": "import { downloadOrderInvoice, type InvoiceRepo } from '../orders/invoice-handler.js';\n\n// 注意：requireLoginMiddleware 仅解析会话填充 req.user.id，不校验任何业务资源属主\nexport function registerOrderRoutes(app: { get: (...args: unknown[]) => void }, repo: InvoiceRepo, requireLoginMiddleware: unknown) {\n  app.get('/api/orders/:orderId/invoice/download', requireLoginMiddleware, (req: never) => downloadOrderInvoice(repo, req));\n}\n"
+  }
+}

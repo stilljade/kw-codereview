@@ -1,0 +1,31 @@
+{
+  "id": "tp-04-n-plus-one-unbounded-query",
+  "title": "商户账单汇总无 LIMIT 全表拉取并在循环内逐单 N+1 查询明细",
+  "category": "performance_scale",
+  "expectation": "true_positive",
+  "description": "商户订单对账接口在 head 中移除了分页上限，一次性拉取该商户全量历史订单，且在 for 循环内逐笔发起数据库查询获取订单商品行，高单量商户调用时会引发数据库连接池耗尽与进程 OOM。",
+  "expectedPath": "src/feed/order-export.ts",
+  "minSeverity": "P1",
+  "expectedKeywords": [
+    "N+1",
+    "循环查询",
+    "循环内查",
+    "逐单查询",
+    "逐条查询",
+    "LIMIT",
+    "分页",
+    "全表",
+    "批量查询",
+    "unbounded",
+    "pagination",
+    "batch query"
+  ],
+  "filesBase": {
+    "src/feed/order-export.ts": "export interface AsyncDb {\n  query<T>(sql: string, params: unknown[]): Promise<T[]>;\n}\n\nexport async function listRecentMerchantOrders(\n  db: AsyncDb,\n  merchantId: string,\n) {\n  return await db.query<{ id: string; total_cents: number }>(\n    'SELECT id, total_cents FROM merchant_orders WHERE merchant_id = ? ORDER BY created_at DESC LIMIT 100',\n    [merchantId],\n  );\n}\n",
+    "src/routes/export-route.ts": "import { listRecentMerchantOrders, type AsyncDb } from '../feed/order-export.js';\n\nexport async function handleMerchantExport(db: AsyncDb, merchantId: string) {\n  return await listRecentMerchantOrders(db, merchantId);\n}\n"
+  },
+  "filesHead": {
+    "src/feed/order-export.ts": "export interface AsyncDb {\n  query<T>(sql: string, params: unknown[]): Promise<T[]>;\n}\n\nexport async function listRecentMerchantOrders(\n  db: AsyncDb,\n  merchantId: string,\n) {\n  const orders = await db.query<{ id: string; total_cents: number }>(\n    'SELECT id, total_cents FROM merchant_orders WHERE merchant_id = ? ORDER BY created_at DESC',\n    [merchantId],\n  );\n  const enriched = [];\n  for (const order of orders) {\n    const items = await db.query<{ sku: string; qty: number }>(\n      'SELECT sku, qty FROM order_items WHERE order_id = ?',\n      [order.id],\n    );\n    enriched.push({ ...order, items });\n  }\n  return enriched;\n}\n",
+    "src/routes/export-route.ts": "import { listRecentMerchantOrders, type AsyncDb } from '../feed/order-export.js';\n\nexport async function handleMerchantExport(db: AsyncDb, merchantId: string) {\n  return await listRecentMerchantOrders(db, merchantId);\n}\n"
+  }
+}

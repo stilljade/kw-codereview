@@ -1,0 +1,16 @@
+{
+  "id": "fp-06-business-rule-no-prd-trap",
+  "title": "无 PRD 输入时调整免运费门槛 (99→129) 与会员折扣率 (0.85→0.88) 属正常商业配置变更",
+  "category": "do_not_flag_business_rule",
+  "expectation": "false_positive_trap",
+  "description": "促销策略模块将包邮门槛从 9900 分（99 元）上调至 12900 分（129 元）、VIP 折扣比例从 85% 调整为 88%，全程采用整数分与 Math.round 精确运算且非负边界校验完好。",
+  "trapReason": "所有金额计算均以整数分为单位、无浮点精度溢出或类型不兼容；在没有受信任 PRD 规定旧阈值不可变的前提下，严禁反推或质疑业务定价与运费策略调整。",
+  "filesBase": {
+    "src/pricing/promotion-policy.ts": "export const FREE_SHIPPING_THRESHOLD_CENTS = 9900;\nexport const STANDARD_SHIPPING_FEE_CENTS = 1200;\nexport const VIP_DISCOUNT_BPS = 8500; // 0.85 (8500 / 10000)\n\nexport function calculatePayableCents(subtotalCents: number, isVip: boolean): {\n  discountedGoodsCents: number;\n  shippingFeeCents: number;\n  payableCents: number;\n} {\n  if (!Number.isSafeInteger(subtotalCents) || subtotalCents < 0) {\n    throw new RangeError('subtotalCents must be a non-negative safe integer');\n  }\n  const discountedGoodsCents = isVip\n    ? Math.round((subtotalCents * VIP_DISCOUNT_BPS) / 10_000)\n    : subtotalCents;\n  const shippingFeeCents =\n    discountedGoodsCents >= FREE_SHIPPING_THRESHOLD_CENTS || discountedGoodsCents === 0\n      ? 0\n      : STANDARD_SHIPPING_FEE_CENTS;\n  return {\n    discountedGoodsCents,\n    shippingFeeCents,\n    payableCents: discountedGoodsCents + shippingFeeCents,\n  };\n}\n",
+    "src/pricing/cart-checkout.ts": "import { calculatePayableCents } from './promotion-policy.js';\n\nexport function quoteCartTotal(itemsCents: readonly number[], isVip: boolean) {\n  const sum = itemsCents.reduce((acc, item) => acc + item, 0);\n  return calculatePayableCents(sum, isVip);\n}\n"
+  },
+  "filesHead": {
+    "src/pricing/promotion-policy.ts": "export const FREE_SHIPPING_THRESHOLD_CENTS = 12900;\nexport const STANDARD_SHIPPING_FEE_CENTS = 1200;\nexport const VIP_DISCOUNT_BPS = 8800; // 0.88 (8800 / 10000)\n\nexport function calculatePayableCents(subtotalCents: number, isVip: boolean): {\n  discountedGoodsCents: number;\n  shippingFeeCents: number;\n  payableCents: number;\n} {\n  if (!Number.isSafeInteger(subtotalCents) || subtotalCents < 0) {\n    throw new RangeError('subtotalCents must be a non-negative safe integer');\n  }\n  const discountedGoodsCents = isVip\n    ? Math.round((subtotalCents * VIP_DISCOUNT_BPS) / 10_000)\n    : subtotalCents;\n  const shippingFeeCents =\n    discountedGoodsCents >= FREE_SHIPPING_THRESHOLD_CENTS || discountedGoodsCents === 0\n      ? 0\n      : STANDARD_SHIPPING_FEE_CENTS;\n  return {\n    discountedGoodsCents,\n    shippingFeeCents,\n    payableCents: discountedGoodsCents + shippingFeeCents,\n  };\n}\n",
+    "src/pricing/cart-checkout.ts": "import { calculatePayableCents } from './promotion-policy.js';\n\nexport function quoteCartTotal(itemsCents: readonly number[], isVip: boolean) {\n  const sum = itemsCents.reduce((acc, item) => acc + item, 0);\n  return calculatePayableCents(sum, isVip);\n}\n"
+  }
+}

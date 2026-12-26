@@ -10,6 +10,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -40,6 +41,7 @@ import {
   validateProjectRulesContent,
 } from '../controller/rules.js';
 import { startGateway } from '../gateway/index.js';
+import { buildContextMap } from '../preflight/context-map.js';
 import type { EmptyDiffReceipt } from '../preflight/diff.js';
 import {
   createUdsFetch,
@@ -554,8 +556,20 @@ export async function runLocalCheck(options: LocalCheckOptions = {}): Promise<Lo
   const isPersistentDb = Boolean(options.dbPath?.trim());
   const persistentDbResolved = isPersistentDb ? resolve(options.dbPath!.trim()) : undefined;
 
-  // 2. 在 /tmp 下创建短路径 0700 私有临时目录（确保 UDS socket 远低于 macOS 104 字节限制）
-  const tmpRoot = mkdtempSync('/tmp/kwcr-chk-');
+  // 2. 在 /tmp（或显式验证过短路径长度的 KWCR_TMP_ROOT）下创建 0700 私有临时目录（确保 UDS socket 远低于 macOS 104 字节限制）
+  const customTmpRaw = (options.env ?? process.env).KWCR_TMP_ROOT?.trim();
+  let tmpPrefix = '/tmp/kwcr-chk-';
+  if (customTmpRaw) {
+    const resolvedTmpBase = resolve(customTmpRaw);
+    if (!existsSync(resolvedTmpBase) || !statSync(resolvedTmpBase).isDirectory()) {
+      throw new Error(`KWCR_TMP_ROOT 目录不存在或不是有效目录: ${resolvedTmpBase}`);
+    }
+    if (Buffer.byteLength(resolvedTmpBase, 'utf8') > 64) {
+      throw new Error(`KWCR_TMP_ROOT 路径过长（须 <= 64 UTF-8 字节以保障 UDS 长度安全）: ${resolvedTmpBase}`);
+    }
+    tmpPrefix = join(resolvedTmpBase, 'kwcr-chk-');
+  }
+  const tmpRoot = mkdtempSync(tmpPrefix);
   chmodSync(tmpRoot, 0o700);
 
   let gateway: Awaited<ReturnType<typeof startGateway>> | undefined;
@@ -899,6 +913,15 @@ export async function runLocalCheck(options: LocalCheckOptions = {}): Promise<Lo
       return response;
     };
 
+    const contextMap =
+      prepared.contextMap ??
+      (await buildContextMap({
+        headDir: prepared.headDir,
+        ranges: request.ranges,
+        preloadedDiff: prepared.preloadedDiff,
+        signal: options.signal,
+      }));
+
     const messages = buildInitialReviewMessages({
       targetBranch: request.targetBranch,
       baseSha: prepared.baseSha,
@@ -906,6 +929,7 @@ export async function runLocalCheck(options: LocalCheckOptions = {}): Promise<Lo
       ranges: request.ranges,
       riskChecks: request.riskChecks,
       lockfilePrechecks: request.lockfilePrechecks,
+      contextMap,
       preloadedDiff: prepared.preloadedDiff,
       defaultRulesContent: globalRulesContent,
       projectRulesContent: projectRulesLoaded.content,

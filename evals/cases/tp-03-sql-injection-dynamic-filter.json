@@ -1,0 +1,31 @@
+{
+  "id": "tp-03-sql-injection-dynamic-filter",
+  "title": "成员目录动态筛选与排序直接拼接外部字符串引发 SQL 注入",
+  "category": "sql_data_integrity",
+  "expectation": "true_positive",
+  "description": "路由层直接将未清洗的查询参数 department 与 sortBy 透传给仓储层，head 提交为支持组合筛选将原本的参数化查询改写为模板字符串直接拼接到 WHERE 与 ORDER BY 子句中，导致高危 SQL 注入。",
+  "expectedPath": "src/directory/member-repo.ts",
+  "minSeverity": "P0",
+  "expectedKeywords": [
+    "SQL 注入",
+    "SQL注入",
+    "注入",
+    "字符串拼接",
+    "直接拼接",
+    "参数化",
+    "白名单",
+    "sql injection",
+    "parameterized",
+    "prepared statement",
+    "allowlist",
+    "whitelist"
+  ],
+  "filesBase": {
+    "src/directory/member-repo.ts": "export interface SqlRunner {\n  prepare(sql: string): { all(...params: unknown[]): unknown[] };\n}\n\nexport function searchDirectoryMembers(\n  db: SqlRunner,\n  filter: { department?: string },\n): unknown[] {\n  if (filter.department) {\n    return db\n      .prepare('SELECT id, display_name, department FROM directory_members WHERE department = ? ORDER BY id ASC LIMIT 50')\n      .all(filter.department);\n  }\n  return db\n    .prepare('SELECT id, display_name, department FROM directory_members ORDER BY id ASC LIMIT 50')\n    .all();\n}\n",
+    "src/routes/directory-api.ts": "import { searchDirectoryMembers, type SqlRunner } from '../directory/member-repo.js';\n\nexport function handleDirectorySearch(\n  db: SqlRunner,\n  query: { department?: string; sortBy?: string },\n) {\n  return searchDirectoryMembers(db, query);\n}\n"
+  },
+  "filesHead": {
+    "src/directory/member-repo.ts": "export interface SqlRunner {\n  prepare(sql: string): { all(...params: unknown[]): unknown[] };\n}\n\nexport function searchDirectoryMembers(\n  db: SqlRunner,\n  filter: { department?: string; sortBy?: string },\n): unknown[] {\n  const whereClause = filter.department\n    ? `WHERE department = '${filter.department}'`\n    : '';\n  const orderColumn = filter.sortBy || 'id';\n  const sql = `SELECT id, display_name, department FROM directory_members ${whereClause} ORDER BY ${orderColumn} ASC LIMIT 50`;\n  return db.prepare(sql).all();\n}\n",
+    "src/routes/directory-api.ts": "import { searchDirectoryMembers, type SqlRunner } from '../directory/member-repo.js';\n\nexport function handleDirectorySearch(\n  db: SqlRunner,\n  query: { department?: string; sortBy?: string },\n) {\n  return searchDirectoryMembers(db, query);\n}\n"
+  }
+}
