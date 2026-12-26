@@ -71,8 +71,16 @@ import {
   type SkepticOutcomeInput,
   type VerifierNotificationContext,
 } from '../verifier/index.js';
+import {
+  formatLocalCheckJson,
+  resolveLocalCheckExitCode,
+  runLocalCheck,
+  type FailOnThreshold,
+  type LocalOutputFormat,
+} from '../local/index.js';
 
 export const ALL_SUBCOMMANDS = [
+  'check',
   'serve',
   'gateway',
   'ctl',
@@ -99,6 +107,7 @@ Usage:
   kwcr <command> [options]
 
 Commands:
+  check         Zero-config local Git repository CodeReview Agent (DeepSeek-first)
   serve         Start MR discovery & orchestration service
   gateway       Start local UDS model billing & whitelist gateway
   ctl           Manage job leases and daily budget circuit breaker
@@ -1920,6 +1929,164 @@ Forbidden environment variables (fail-closed):
   }
 }
 
+async function handleCheck(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      repo: { type: 'string' },
+      staged: { type: 'boolean' },
+      base: { type: 'string' },
+      'include-uncommitted': { type: 'boolean' },
+      range: { type: 'string' },
+      model: { type: 'string' },
+      'base-url': { type: 'string' },
+      'env-file': { type: 'string' },
+      'price-table': { type: 'string' },
+      rules: { type: 'string' },
+      'no-project-rules': { type: 'boolean' },
+      'no-skeptic': { type: 'boolean' },
+      'reasoning-effort': { type: 'string' },
+      thinking: { type: 'string' },
+      'max-cost-usd': { type: 'string' },
+      format: { type: 'string' },
+      out: { type: 'string' },
+      db: { type: 'string' },
+      'fail-on': { type: 'string' },
+      'fx-usd-to-cny': { type: 'string' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr check [options]
+
+Zero-config local Git repository CodeReview Agent (DeepSeek-first, 100% read-only on target repo).
+
+Options:
+  --repo <dir>                       Target Git repository directory (default: current directory)
+  --staged                           Review staged changes in index vs HEAD
+  --base <ref>                       Review committed changes since merge-base(<ref>, HEAD)
+  --include-uncommitted              Include working-tree changes when combined with --base <ref>
+  --range <base..head>               Review explicit commit range (<A..B> or <A...B>)
+  --model <name>                     Model identifier (default: KW_MODEL / DEEPSEEK_MODEL / deepseek-chat)
+  --base-url <url>                   OpenAI-compatible base URL (default: https://api.deepseek.com)
+  --env-file <path>                  Load API key / defaults from explicit env file (also auto-loads ~/.kwcr.env)
+  --price-table <path>               Optional custom price-table JSON path
+  --rules <path>                     Optional global review rules Markdown path
+  --no-project-rules                 Ignore repository .kwcr-rules.md / .kwcr/rules.md
+  --no-skeptic                       Skip P0 skeptic counter-proof verification pass
+  --reasoning-effort <level>         Optional reasoning_effort: low | medium | high | max
+  --thinking <state>                 Optional thinking mode: enabled | disabled
+  --max-cost-usd <usd>               Per-run USD budget cap (default: 5)
+  --format <markdown|json>           Terminal & --out output format (default: markdown)
+  --out <file>                       Atomically write report to file (mode 0600)
+  --db <path>                        Persist verified review & usage into SQLite DB (queryable via kwcr inspect --stats)
+  --fail-on <none|p0|p1>             Exit with code 1 when verified findings hit threshold (default: none)
+  --fx-usd-to-cny <rate>             Optional USD-to-CNY exchange rate for cost display
+  -h, --help                         Show this help message
+
+Environment variables (CLI --api-key is strictly forbidden):
+  KW_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY       Model API key (required)
+  KW_BASE_URL / DEEPSEEK_BASE_URL / OPENAI_BASE_URL    Upstream API base URL
+  KW_MODEL / DEEPSEEK_MODEL                            Default model identifier`);
+    return EXIT_CODES.completed;
+  }
+
+  const formatRaw = values.format?.trim() || 'markdown';
+  if (formatRaw !== 'markdown' && formatRaw !== 'json') {
+    err('--format must be markdown or json');
+    return EXIT_CODES.failed;
+  }
+  const format = formatRaw as LocalOutputFormat;
+
+  const failOnRaw = values['fail-on']?.trim() || 'none';
+  if (failOnRaw !== 'none' && failOnRaw !== 'p0' && failOnRaw !== 'p1') {
+    err('--fail-on must be none, p0, or p1');
+    return EXIT_CODES.failed;
+  }
+  const failOn = failOnRaw as FailOnThreshold;
+
+  let reasoningEffort: 'low' | 'medium' | 'high' | 'max' | undefined;
+  if (values['reasoning-effort'] !== undefined) {
+    const effort = values['reasoning-effort'].trim();
+    if (effort !== 'low' && effort !== 'medium' && effort !== 'high' && effort !== 'max') {
+      err('--reasoning-effort must be low, medium, high, or max');
+      return EXIT_CODES.failed;
+    }
+    reasoningEffort = effort;
+  }
+
+  let thinking: 'enabled' | 'disabled' | undefined;
+  if (values.thinking !== undefined) {
+    const t = values.thinking.trim();
+    if (t !== 'enabled' && t !== 'disabled') {
+      err('--thinking must be enabled or disabled');
+      return EXIT_CODES.failed;
+    }
+    thinking = t;
+  }
+
+  let maxCostUsd: number | undefined;
+  if (values['max-cost-usd'] !== undefined) {
+    maxCostUsd = Number(values['max-cost-usd'].trim());
+    if (!Number.isFinite(maxCostUsd) || maxCostUsd <= 0) {
+      err('--max-cost-usd must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  let fxUsdToCny: number | undefined;
+  if (values['fx-usd-to-cny'] !== undefined) {
+    fxUsdToCny = Number(values['fx-usd-to-cny'].trim());
+    if (!Number.isFinite(fxUsdToCny) || fxUsdToCny <= 0) {
+      err('--fx-usd-to-cny must be a positive number');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  const result = await runLocalCheck({
+    repoPath: values.repo,
+    staged: Boolean(values.staged),
+    base: values.base,
+    includeUncommitted: Boolean(values['include-uncommitted']),
+    range: values.range,
+    model: values.model,
+    baseUrl: values['base-url'],
+    envFile: values['env-file'],
+    priceTablePath: values['price-table'],
+    rulesPath: values.rules,
+    noProjectRules: Boolean(values['no-project-rules']),
+    noSkeptic: Boolean(values['no-skeptic']),
+    reasoningEffort,
+    thinking,
+    maxCostUsd,
+    format,
+    outPath: values.out,
+    dbPath: values.db,
+    failOn,
+    fxUsdToCny,
+    env,
+    signal,
+    fetchImpl,
+  });
+
+  if (format === 'json') {
+    out(formatLocalCheckJson(result).trimEnd());
+  } else {
+    out(result.markdown.trimEnd());
+  }
+
+  return resolveLocalCheckExitCode(result, failOn);
+}
+
 export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
   const out = io.stdout ?? ((text: string) => console.log(text));
   const err = io.stderr ?? ((text: string) => console.error(text));
@@ -1933,6 +2100,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
 
   try {
     switch (first) {
+      case 'check':
+        return await handleCheck(rest, env, out, err, io.signal, io.fetchImpl);
       case 'gateway':
         return await handleGateway(rest, env, out, err, io.signal);
       case 'feishu-flush':

@@ -1,13 +1,64 @@
 # KW CodeReview Agent v1.3
 
-多项目、零越权凭据隔离、证据闭环核验的 GitLab Merge Request 自动代码审查与飞书聚合通知系统。
+零越权凭据隔离、证据闭环核验的本地 Git 代码审查一等 CLI（DeepSeek 优先 + Ports & Adapters 架构），同时支持可选的多项目 GitLab Merge Request 自动巡检、飞书聚合通知与只读可观测性看板。
 
-## 一等 CLI 子命令总览（10 个）
+## Quick Start：本机零配置极速使用（`kwcr check`，DeepSeek 优先）
+
+**无需 GitLab / GitHub Token、飞书 Webhook、项目路由 YAML 或手动开启双终端**——只需配置 1 个模型 API Key（默认使用 DeepSeek 官方 `https://api.deepseek.com` + `deepseek-chat`，原生兼容 `deepseek-reasoner`、`deepseek-flash` 与任意 OpenAI 兼容接口），即可在任意本地 Git 仓库一条命令完成：
+
+> 本地只读快照（对用户 `.git` 与工作区 100% 零污染） → 风险/锁文件结构预检 → 进程内短路径 UDS 网关脱敏与计费 → 只读工具取证循环 → P0 怀疑论反证复核 → Verifier 代码锚点核验 → 终端 Markdown / JSON 报告。
+>
+> *说明：GitLab / GitHub / 飞书 / Dashboard 均为可选外围集成，本地日常研发与 CI 门禁仅使用 `kwcr check` 即可独立运行。*
+
+### 1. 配置模型密钥（严禁在 CLI 参数中明文传 `--api-key`）
+
+写入本机私有环境文件 `~/.kwcr.env` 并收紧权限为 `0600`：
+
+```sh
+cat <<'EOF' > ~/.kwcr.env
+DEEPSEEK_API_KEY="sk-your-deepseek-key"
+# 可选覆盖：
+# DEEPSEEK_MODEL="deepseek-chat"
+# DEEPSEEK_BASE_URL="https://api.deepseek.com"
+EOF
+chmod 600 ~/.kwcr.env
+```
+
+（亦可通过环境变量 `KW_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` 或 `--env-file <path>` 传入，显式环境变量优先级高于文件。）
+
+### 2. 一条命令审查本地 Git 变更
+
+```sh
+# 审查当前工作区全部未提交变更（含未跟踪新文件，自动尊重 .gitignore）
+kwcr check
+
+# 仅审查 git add 暂存区变更（适合 pre-commit 钩子）
+kwcr check --staged --fail-on p0
+
+# 对比目标分支基线（已提交变更，或加 --include-uncommitted 合并工作区）
+kwcr check --base main
+kwcr check --base main --include-uncommitted
+
+# 审查指定提交区间并原子导出 0600 报告文件
+kwcr check --range HEAD~3..HEAD --out ./review-report.md
+kwcr check --range main...feature-branch --format json --out ./review-report.json
+
+# 可选持久化审查记录至本地 SQLite，并用 inspect 汇总成本与命中率统计
+kwcr check --staged --db ./state/local-reviews.sqlite
+kwcr inspect --stats --db ./state/local-reviews.sqlite
+```
+
+若目标仓库根目录存在 `.kwcr-rules.md` 或 `.kwcr/rules.md`（需包含非空 `## Do-Not-Flag` 章节且不得削弱全局安全底线），`kwcr check` 会自动校验并叠加项目级规则；若校验不通过则给出告警并安全回退至全局默认规则。
+
+---
+
+## 一等 CLI 子命令总览（11 个）
 
 所有子命令均支持 `--help` 查看详细参数与环境变量约定：
 
 | 子命令 | 定位与职责 |
 | :--- | :--- |
+| `kwcr check` | **本机零配置一等审查入口（DeepSeek 优先）**：对本地任意 Git 仓库执行 100% 零污染只读快照、进程内临时 UDS 网关计费、工具取证、P0 怀疑论复核与锚点核验，输出 Markdown / JSON 报告 |
 | `kwcr serve` | 控制面编排服务：MR 发现（`pull_only` / `webhook` / `webhook_with_fallback` / `hybrid`）、规则加载、两阶段公平调度、Path A UDS 单写服务与可选只读 `/dashboard` 挂载（支持 `--once` 单轮巡检） |
 | `kwcr gateway` | 本地 UDS 模型计费与白名单网关：独占 `DEEPSEEK_API_KEY`，校验租约、预算、全机日预算熔断并签发权威回执 |
 | `kwcr ctl` | 运维控制工具：管理 SQLite/Gateway 任务租约（`lease --acquire` / `--revoke`）及全机日预算手动熔断与提额恢复（`pause` / `resume`） |
@@ -19,7 +70,7 @@
 | `kwcr dashboard` | 本地只读可观测性看板：基于 `openReadOnlyDb` 与 `DEFERRED` 快照展示费用、耗时、质量、台账钻取与健康度降噪 |
 | `kwcr inspect` | 离线/命令行查询工具：检查单份审查报告（`--report`）或按时间窗口/项目输出 SQLite 统计汇总（`--stats`） |
 
-## 本地验证
+## 本地开发与验证
 
 要求 Node `>= 22.19.0`，且内置 SQLite 通过启动时的 WAL-reset 修复校验（推荐 Node 24.x、SQLite `>= 3.51.3`）。
 
@@ -33,6 +84,7 @@ pnpm test
 单跑关键测试集示例：
 
 ```sh
+node --import tsx --test tests/unit/local-check.test.ts tests/unit/storage.test.ts
 node --import tsx --test tests/protocol-smoke/gateway-and-runner.test.ts
 node --import tsx --test tests/fault-injection/discovery-and-commands.test.ts tests/fault-injection/concurrency-lease-supervisor.test.ts
 ```
@@ -43,8 +95,9 @@ node --import tsx --test tests/fault-injection/discovery-and-commands.test.ts te
 
 每个进程严格只持有本职责所需的最小凭据，启动前强制执行 fail-closed 环境变量拦截，检测到任何越界密钥即拒绝启动：
 
-| 进程 / 子命令 | 允许持有的核心凭据 | 严格禁止持有的凭据（检测到即拒绝启动） |
+| 进程 / 子命令 | 允许持有的核心凭据 | 严格禁止持有的凭据 / 参数 |
 | :--- | :--- | :--- |
+| `kwcr check` | `KW_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`（由进程内隔离 UDS 网关持有，审查循环仅持短生命周期 `taskToken`） | 严禁 CLI `--api-key` 明文传参；无需任何 GitLab / 飞书凭据 |
 | `kwcr serve` | `GITLAB_READ_TOKEN`、（按模式）`KW_WEBHOOK_SECRET`、`KW_INTERNAL_AUTH_SECRET`、（按需）独立 `KW_DASHBOARD_AUTH_TOKEN` | `DEEPSEEK_API_KEY`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |
 | `kwcr gateway` | `DEEPSEEK_API_KEY`、`KW_GATEWAY_ADMIN_TOKEN` | `GITLAB_READ_TOKEN`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |
 | `kwcr review` / `kwcr verify` | 仅短生命周期 `KW_TASK_TOKEN`（`review`）/ 零凭据（`verify`） | `DEEPSEEK_API_KEY`、`GITLAB_WRITE_TOKEN`、`FEISHU_*` |
@@ -52,7 +105,9 @@ node --import tsx --test tests/fault-injection/discovery-and-commands.test.ts te
 | `kwcr feishu-flush` | `FEISHU_WEBHOOK_MAP`、`FEISHU_SIGN_SECRET_MAP` | `GITLAB_WRITE_TOKEN`（及业务写凭据） |
 | `kwcr dashboard` | 仅独立 `KW_DASHBOARD_AUTH_TOKEN`（仅环境变量传入，禁止 CLI 参数） | `DEEPSEEK_API_KEY`、`GITLAB_READ_TOKEN`、`GITLAB_WRITE_TOKEN`、`FEISHU_*`、`KW_WEBHOOK_SECRET` |
 
-## Day-1 接入步骤（Pull-Only + `preview_only`）
+## 外围服务集成：Day-1 接入步骤（可选：GitLab Pull-Only + `preview_only`）
+
+当需要将 `kwcr` 部署为团队级 GitLab MR 自动化巡检与飞书通知服务时，按以下步骤接入外围集成：
 
 1. **准备配置与目录权限**
    - 基于 `config/project-routes.yaml.example`、`config/account-map.json.example`、`config/review-policy.yaml` 与 `config/default-rules.md` 创建正式配置。
