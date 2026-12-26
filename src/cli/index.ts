@@ -1,11 +1,31 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { BudgetPolicySchema, EXIT_CODES, type ReviewNotificationEvent } from '../contracts/index.js';
+import {
+  BudgetPolicySchema,
+  EXIT_CODES,
+  GatewayRequestReceiptSchema,
+  RawReviewReportSchema,
+  ReviewRequestSchema,
+  type ChangedRange,
+  type CoverageEntry,
+  type CoverageStatus,
+  type EvidenceRef,
+  type GatewayRequestReceipt,
+  type ReviewNotificationEvent,
+} from '../contracts/index.js';
 import { formatDoctorReport, runDoctor } from '../doctor/index.js';
 import { startGateway } from '../gateway/index.js';
 import {
@@ -14,12 +34,28 @@ import {
   type StatsOutputFormat,
 } from '../observability/inspect.js';
 import {
+  computeManifestHash,
+  computeSnapshotHash,
+  parseRepositoryDiff,
+  type EmptyDiffReceipt,
+  type PreloadedDiff,
+} from '../preflight/index.js';
+import {
   FeishuAggregator,
   loadAccountMap,
   loadProjectRoutes,
 } from '../publisher/feishu-aggregator/index.js';
-import { createUdsFetch } from '../review/engine/uds-fetch.js';
+import { GitLabPublisher } from '../publisher/gitlab.js';
+import { createUdsFetch, runReviewLoop } from '../review/engine/index.js';
+import { buildInitialReviewMessages } from '../review/prompts/index.js';
+import { createReviewTools } from '../review/tools/index.js';
 import { migrate, openDb, StorageRepository } from '../storage/index.js';
+import {
+  computeEvidencePackageDigest,
+  verifyReviewPackage,
+  type SkepticOutcomeInput,
+  type VerifierNotificationContext,
+} from '../verifier/index.js';
 
 export const ALL_SUBCOMMANDS = [
   'serve',
@@ -39,6 +75,7 @@ export interface CliIo {
   stderr?: (text: string) => void;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
 }
 
 const MAIN_HELP = `kwcr - KW CodeReview Agent v1.3 CLI
@@ -50,9 +87,9 @@ Commands:
   serve         Start MR discovery & orchestration service (Milestone 3)
   gateway       Start local UDS model billing & whitelist gateway
   ctl           Manage job leases and daily budget circuit breaker
-  review        Execute sandboxed MR review loop (Milestone 2)
-  verify        Verify raw review evidence & run P0 skeptic check (Milestone 2)
-  publish       Publish verified review to GitLab & Outbox (Milestone 2)
+  review        Execute sandboxed read-only MR review loop
+  verify        Verify raw review evidence & commit verified results
+  publish       Publish verified review deliveries to GitLab
   feishu-flush  Flush pending Feishu notifications (immediate|window|weekly-report)
   doctor        Run read-only environment & configuration diagnostics
   dashboard     Start local read-only observability dashboard (Milestone 3)
@@ -60,8 +97,49 @@ Commands:
 
 Run "kwcr <command> --help" for command-specific options.`;
 
+const CLI_DIR = dirname(fileURLToPath(import.meta.url));
+const PACKAGE_ROOT = resolve(CLI_DIR, '../..');
+
 function ensurePrivateParentDir(filePath: string): void {
   mkdirSync(dirname(resolve(filePath)), { recursive: true, mode: 0o700 });
+}
+
+function atomicWriteJson(targetPath: string, value: unknown): void {
+  const absTarget = resolve(targetPath);
+  ensurePrivateParentDir(absTarget);
+  const tmpPath = `${absTarget}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(tmpPath, absTarget);
+  } catch (error) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error while preserving original exception
+    }
+    throw error;
+  }
+}
+
+function findForbiddenEnvVars(
+  env: NodeJS.ProcessEnv,
+  exactNames: readonly string[],
+  prefixes: readonly string[],
+): string[] {
+  const hits: string[] = [];
+  for (const [key, val] of Object.entries(env)) {
+    if (typeof val !== 'string' || val.length === 0) continue;
+    if (exactNames.includes(key) || prefixes.some((prefix) => key.startsWith(prefix))) {
+      hits.push(key);
+    }
+  }
+  return hits.sort();
+}
+
+function resolveDefaultConfigFile(relativePath: string): string {
+  const cwdCandidate = resolve(relativePath);
+  if (existsSync(cwdCandidate)) return cwdCandidate;
+  return resolve(PACKAGE_ROOT, relativePath);
 }
 
 function parseJsonMap(raw: string | undefined, label: string): Record<string, string> {
@@ -609,9 +687,723 @@ async function handleInspect(args: string[], env: NodeJS.ProcessEnv, out: (s: st
   return EXIT_CODES.completed;
 }
 
+const SkepticOutcomeInputSchema = z.strictObject({
+  findingId: z.string().min(1).optional(),
+  findingFingerprint: z.string().min(1).optional(),
+  locationEvidenceId: z.string().min(1).optional(),
+  status: z.enum(['confirmed', 'p0_demoted_by_skeptic', 'skeptic_check_skipped']),
+  demoteTo: z.enum(['P1', 'suspected']).optional(),
+  note: z.string().optional(),
+});
+
+const VerifierNotificationContextSchema = z.strictObject({
+  projectName: z.string().min(1),
+  mrTitle: z.string(),
+  mrUrl: z.url(),
+  targetChatGroupId: z.string().min(1),
+  reviewerOpenIds: z.array(z.string().min(1)).optional(),
+});
+
+function isRangeFullyCoveredLocally(
+  range: ChangedRange,
+  intervals: readonly { side: 'old' | 'new'; from: number; to: number }[],
+): boolean {
+  const checkSide = (side: 'old' | 'new', expected: [number, number] | undefined): boolean => {
+    if (!expected) return true;
+    const matching = intervals
+      .filter((iv) => iv.side === side)
+      .sort((a, b) => a.from - b.from || a.to - b.to);
+    if (matching.length === 0) return false;
+    let coveredUpTo = expected[0] - 1;
+    for (const iv of matching) {
+      if (iv.from > coveredUpTo + 1) break;
+      if (iv.to > coveredUpTo) coveredUpTo = iv.to;
+      if (coveredUpTo >= expected[1]) return true;
+    }
+    return coveredUpTo >= expected[1];
+  };
+
+  if (range.newRange) return checkSide('new', range.newRange);
+  if (range.oldRange) return checkSide('old', range.oldRange);
+  return intervals.length > 0;
+}
+
+function computePreliminaryCoverageStatus(
+  ranges: readonly ChangedRange[],
+  coverageEntries: readonly CoverageEntry[],
+  evidences: readonly EvidenceRef[],
+  emptyDiffReceipt: EmptyDiffReceipt | null,
+): CoverageStatus {
+  const requiredRanges = ranges.filter((r) => r.disposition === 'required');
+  if (ranges.length === 0 && emptyDiffReceipt?.treesIdentical) {
+    return 'full_physical_coverage';
+  }
+  if (requiredRanges.length === 0) {
+    return 'unknown_coverage';
+  }
+  const evMap = new Map(evidences.map((ev) => [ev.id, ev]));
+  const covMap = new Map(coverageEntries.map((c) => [c.rangeId, c]));
+  let full = 0;
+  let partial = 0;
+  for (const range of requiredRanges) {
+    const entry = covMap.get(range.id);
+    if (!entry || entry.evidenceIds.length === 0) continue;
+    const refs = entry.evidenceIds
+      .map((id) => evMap.get(id))
+      .filter((ev): ev is EvidenceRef => Boolean(ev));
+    if (refs.length === 0) continue;
+    const anyTruncated = refs.some((ev) => ev.truncated);
+    if (!anyTruncated && isRangeFullyCoveredLocally(range, entry.deliveredIntervals)) {
+      full += 1;
+    } else {
+      partial += 1;
+    }
+  }
+  if (full === requiredRanges.length) return 'full_physical_coverage';
+  if (full > 0 || partial > 0) return 'partial_physical_coverage';
+  return 'unknown_coverage';
+}
+
+async function loadOrBuildPreloadedDiff(options: {
+  snapshotDir: string;
+  outputWorkDir: string;
+  requestOutputWorkDir: string;
+  baseSha: string;
+  headSha: string;
+  ranges: readonly ChangedRange[];
+  signal?: AbortSignal;
+}): Promise<PreloadedDiff> {
+  const candidates = [
+    join(resolve(options.outputWorkDir), 'preloaded-diff.json'),
+    join(resolve(options.requestOutputWorkDir), 'preloaded-diff.json'),
+    join(resolve(options.snapshotDir), 'preloaded-diff.json'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return JSON.parse(readFileSync(candidate, 'utf8')) as PreloadedDiff;
+    }
+  }
+
+  // Minimal fallback: if snapshotDir is a bare git repo, delegate to parseRepositoryDiff.
+  if (existsSync(join(resolve(options.snapshotDir), 'HEAD'))) {
+    const parsed = await parseRepositoryDiff({
+      bareRepoPath: resolve(options.snapshotDir),
+      baseSha: options.baseSha,
+      headSha: options.headSha,
+      signal: options.signal,
+    });
+    return parsed.preloadedDiff;
+  }
+
+  // Fallback for read-only exported snapshots without preloaded-diff.json: synthesize minimal hunks from head/base trees.
+  const hunks: PreloadedDiff['hunks'] = [];
+  const textLines: string[] = [];
+  for (const range of options.ranges) {
+    if (range.disposition !== 'required') continue;
+    const relPath = range.newPath ?? range.oldPath;
+    if (!relPath) continue;
+    const sideDir = range.newPath ? 'head' : 'base';
+    const span = range.newPath ? range.newRange : range.oldRange;
+    const absFile = join(resolve(options.snapshotDir), sideDir, relPath);
+    if (!existsSync(absFile)) continue;
+    const fileLines = readFileSync(absFile, 'utf8').replace(/\r\n/g, '\n').split('\n');
+    const start = span ? Math.max(1, span[0]) : 1;
+    const end = span ? Math.min(fileLines.length, span[1]) : fileLines.length;
+    const header = `@@ -${range.oldRange ? `${range.oldRange[0]},${range.oldRange[1] - range.oldRange[0] + 1}` : '0,0'} +${range.newRange ? `${range.newRange[0]},${range.newRange[1] - range.newRange[0] + 1}` : '0,0'} @@`;
+    const prefix = range.newPath ? '+' : '-';
+    const lines = [header, ...fileLines.slice(start - 1, end).map((line) => `${prefix}${line}`)];
+    hunks.push({
+      rangeId: range.id,
+      oldPath: range.oldPath,
+      newPath: range.newPath,
+      changeType: range.changeType,
+      oldRange: range.oldRange,
+      newRange: range.newRange,
+      header,
+      lines,
+      lineTruncated: false,
+      truncated: false,
+      complete: true,
+    });
+    textLines.push(...lines);
+  }
+  return {
+    text: textLines.join('\n'),
+    hunks,
+    totalLines: textLines.length,
+    maxLines: 2000,
+    maxLineBytes: 4096,
+    lineTruncated: false,
+    truncated: false,
+    complete: true,
+    coverageGaps: [],
+  };
+}
+
+async function handleReview(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      request: { type: 'string' },
+      out: { type: 'string' },
+      'gateway-socket': { type: 'string' },
+      'task-token': { type: 'string' },
+      'snapshot-dir': { type: 'string' },
+      'output-dir': { type: 'string' },
+      'price-table': { type: 'string' },
+      model: { type: 'string' },
+      'default-rules': { type: 'string' },
+      'project-rules': { type: 'string' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr review --request <json> [options]
+
+Options:
+  --request <json>         ReviewRequest JSON file path (required)
+  --out <file>             Optional extra output path for raw-report JSON
+  --gateway-socket <sock>  Local gateway UDS path (default: KW_GATEWAY_SOCKET)
+  --task-token <tok>       Short-lived gateway task token (default: KW_TASK_TOKEN)
+  --snapshot-dir <dir>     Immutable read-only snapshot dir (default: KW_SNAPSHOT_DIR or request)
+  --output-dir <dir>       Writable output work dir (default: KW_OUTPUT_DIR or request)
+  --price-table <path>     Price table JSON path (default: KW_PRICE_TABLE or config/price-table.json)
+  --model <name>           Allowed model name (default: KW_MODEL or deepseek-flash)
+  --default-rules <path>   Optional global default rules Markdown file
+  --project-rules <path>   Optional project rules Markdown file`);
+    return EXIT_CODES.completed;
+  }
+
+  // Hard zero-credential security gate (fail-closed)
+  const forbiddenEnv = findForbiddenEnvVars(env, ['DEEPSEEK_API_KEY', 'GITLAB_WRITE_TOKEN'], ['FEISHU_']);
+  if (forbiddenEnv.length > 0) {
+    err(`Security error: review refuses to run with forbidden credential environment variable(s): ${forbiddenEnv.join(', ')}`);
+    return EXIT_CODES.failed;
+  }
+
+  const requestPath = values.request?.trim();
+  if (!requestPath) {
+    err('review requires --request <json>');
+    return EXIT_CODES.failed;
+  }
+
+  const request = ReviewRequestSchema.parse(JSON.parse(readFileSync(resolve(requestPath), 'utf8')));
+
+  if (env.KW_RUN_ID && env.KW_RUN_ID !== request.runId) {
+    err(`Identity mismatch: KW_RUN_ID (${env.KW_RUN_ID}) does not match request.runId (${request.runId})`);
+    return EXIT_CODES.failed;
+  }
+  if (env.KW_ATTEMPT_ID && env.KW_ATTEMPT_ID !== request.attemptId) {
+    err(`Identity mismatch: KW_ATTEMPT_ID (${env.KW_ATTEMPT_ID}) does not match request.attemptId (${request.attemptId})`);
+    return EXIT_CODES.failed;
+  }
+  if (env.KW_FENCING_TOKEN !== undefined && env.KW_FENCING_TOKEN !== '') {
+    const envFence = Number(env.KW_FENCING_TOKEN);
+    if (!Number.isInteger(envFence) || envFence !== request.fencingToken) {
+      err(`Identity mismatch: KW_FENCING_TOKEN (${env.KW_FENCING_TOKEN}) does not match request.fencingToken (${request.fencingToken})`);
+      return EXIT_CODES.failed;
+    }
+  }
+
+  const gatewaySocket = values['gateway-socket']?.trim() || env.KW_GATEWAY_SOCKET?.trim();
+  const taskToken = values['task-token']?.trim() || env.KW_TASK_TOKEN?.trim();
+  if (!gatewaySocket || !taskToken) {
+    err('review requires --gateway-socket / KW_GATEWAY_SOCKET and --task-token / KW_TASK_TOKEN');
+    return EXIT_CODES.failed;
+  }
+
+  const snapshotDir = resolve(
+    values['snapshot-dir']?.trim() || env.KW_SNAPSHOT_DIR?.trim() || request.snapshot.readOnlySnapshotDir,
+  );
+  const outputWorkDir = resolve(
+    values['output-dir']?.trim() || env.KW_OUTPUT_DIR?.trim() || request.snapshot.outputWorkDir,
+  );
+  mkdirSync(outputWorkDir, { recursive: true, mode: 0o700 });
+
+  const priceTablePath =
+    values['price-table']?.trim() ||
+    env.KW_PRICE_TABLE?.trim() ||
+    env.KW_PRICE_TABLE_FILE?.trim() ||
+    resolveDefaultConfigFile('config/price-table.json');
+  const model = values.model?.trim() || env.KW_MODEL?.trim() || 'deepseek-flash';
+  const defaultRulesPath = values['default-rules']?.trim() || resolveDefaultConfigFile('config/default-rules.md');
+  const projectRulesPath = values['project-rules']?.trim();
+
+  let emptyDiffReceipt: EmptyDiffReceipt | null = null;
+  for (const candidate of [
+    join(outputWorkDir, 'empty-diff-receipt.json'),
+    join(resolve(request.snapshot.outputWorkDir), 'empty-diff-receipt.json'),
+    join(snapshotDir, 'empty-diff-receipt.json'),
+  ]) {
+    if (existsSync(candidate)) {
+      emptyDiffReceipt = JSON.parse(readFileSync(candidate, 'utf8')) as EmptyDiffReceipt;
+      break;
+    }
+  }
+
+  const snapshotHash = computeSnapshotHash(snapshotDir, request.snapshot.baseSha, request.snapshot.headSha);
+  if (snapshotHash !== request.snapshot.snapshotHash) {
+    err('Snapshot integrity mismatch: recomputed snapshotHash does not match ReviewRequest');
+    return EXIT_CODES.failed;
+  }
+  const manifestHash = computeManifestHash({
+    ranges: request.ranges,
+    riskChecks: request.riskChecks,
+    lockfilePrechecks: request.lockfilePrechecks,
+    emptyDiffReceipt,
+  });
+  if (manifestHash !== request.snapshot.manifestHash) {
+    err('Manifest integrity mismatch: recomputed manifestHash does not match ReviewRequest');
+    return EXIT_CODES.failed;
+  }
+
+  const preloadedDiff = await loadOrBuildPreloadedDiff({
+    snapshotDir,
+    outputWorkDir,
+    requestOutputWorkDir: request.snapshot.outputWorkDir,
+    baseSha: request.snapshot.baseSha,
+    headSha: request.snapshot.headSha,
+    ranges: request.ranges,
+    signal,
+  });
+
+  const requestMeta = new Map<
+    string,
+    {
+      requestId: string;
+      status: 'sent' | 'acknowledged' | 'failed' | 'unknown';
+      sentEvidenceIds: string[];
+      issuedAt: string;
+    }
+  >();
+  let inFlightRequestId: string | undefined;
+
+  let suiteRef: ReturnType<typeof createReviewTools> | undefined;
+  const markInFlightAcknowledged = () => {
+    if (!inFlightRequestId) return;
+    const meta = requestMeta.get(inFlightRequestId);
+    if (meta && meta.status === 'sent') {
+      meta.status = 'acknowledged';
+      if (meta.sentEvidenceIds.length > 0) {
+        suiteRef?.ledger.bindDeliveredRequestId(meta.sentEvidenceIds, meta.requestId);
+      }
+    }
+    inFlightRequestId = undefined;
+  };
+
+  const suite = createReviewTools({
+    snapshotDir,
+    outputWorkDir,
+    baseSha: request.snapshot.baseSha,
+    headSha: request.snapshot.headSha,
+    ranges: request.ranges,
+    preloadedDiff,
+    // Tools only run after the previous turn's SSE stream completed cleanly.
+    getCurrentRequestId: () => {
+      markInFlightAcknowledged();
+      return undefined;
+    },
+  });
+  suiteRef = suite;
+
+  const baseFetch = fetchImpl ?? createUdsFetch(gatewaySocket);
+  const trackingFetch: typeof fetch = async (input, init) => {
+    const unboundEvidenceIds = suite.ledger
+      .listEvidences()
+      .filter((ev) => !ev.deliveredInRequestId)
+      .map((ev) => ev.id);
+    const response = await baseFetch(input, init);
+    const reqId = response.headers.get('x-kwcr-request-id');
+    if (reqId) {
+      inFlightRequestId = reqId;
+      requestMeta.set(reqId, {
+        requestId: reqId,
+        status: response.ok ? 'sent' : 'failed',
+        sentEvidenceIds: unboundEvidenceIds,
+        issuedAt: new Date().toISOString(),
+      });
+    }
+    return response;
+  };
+
+  const messages = buildInitialReviewMessages({
+    targetBranch: request.targetBranch,
+    baseSha: request.snapshot.baseSha,
+    headSha: request.snapshot.headSha,
+    ranges: request.ranges,
+    riskChecks: request.riskChecks,
+    lockfilePrechecks: request.lockfilePrechecks,
+    trustedRules: request.trustedRules,
+    previousUnresolvedFindings: request.previousUnresolvedFindings,
+    preloadedDiff,
+    defaultRulesPath,
+    projectRulesPath,
+  });
+
+  const loopResult = await runReviewLoop({
+    gatewaySocket,
+    taskToken,
+    model,
+    messages,
+    tools: suite.tools,
+    budget: request.budget,
+    priceTable: priceTablePath,
+    reasoningEffort: request.reasoningEffort,
+    signal,
+    fetch: trackingFetch,
+    validateSubmission: (submission) => {
+      markInFlightAcknowledged();
+      return suite.submitGate.validateForRunner(submission);
+    },
+  });
+
+  if (loopResult.executionStatus === 'completed') {
+    markInFlightAcknowledged();
+  }
+
+  const nowIso = new Date().toISOString();
+  const gatewayReceipts: GatewayRequestReceipt[] = loopResult.requestIds.map((requestId) => {
+    const tracked = requestMeta.get(requestId);
+    const upstreamStatus: GatewayRequestReceipt['upstreamStatus'] =
+      tracked?.status === 'acknowledged'
+        ? 'acknowledged'
+        : tracked?.status === 'failed'
+          ? 'failed'
+          : 'unknown';
+    return GatewayRequestReceiptSchema.parse({
+      requestId,
+      runId: request.runId,
+      attemptId: request.attemptId,
+      fencingToken: request.fencingToken,
+      upstreamStatus,
+      rawUsage: {},
+      issuedAt: tracked?.issuedAt ?? nowIso,
+    });
+  });
+
+  const evidences = suite.ledger.listEvidences();
+  const coverage = suite.ledger.buildCoverageEntries(request.ranges);
+  const coverageStatus = computePreliminaryCoverageStatus(
+    request.ranges,
+    coverage,
+    evidences,
+    emptyDiffReceipt,
+  );
+
+  const manifestWithoutDigest = JSON.parse(
+    JSON.stringify({
+      manifestVersion: '1.3' as const,
+      runId: request.runId,
+      attemptId: request.attemptId,
+      fencingToken: request.fencingToken,
+      snapshotHash,
+      manifestHash,
+      evidences,
+      coverage,
+      gatewayReceipts,
+    }),
+  ) as {
+    manifestVersion: '1.3';
+    runId: string;
+    attemptId: string;
+    fencingToken: number;
+    snapshotHash: string;
+    manifestHash: string;
+    evidences: EvidenceRef[];
+    coverage: CoverageEntry[];
+    gatewayReceipts: GatewayRequestReceipt[];
+  };
+  const packageDigest = computeEvidencePackageDigest(manifestWithoutDigest);
+
+  const submission =
+    loopResult.submission ??
+    suite.submitGate.getAcceptedSubmission() ??
+    suite.submitGate.getRetainedValidSubmission();
+  const rawReport = RawReviewReportSchema.parse({
+    schemaVersion: '1.3',
+    runId: request.runId,
+    attemptId: request.attemptId,
+    fencingToken: request.fencingToken,
+    reviewKey: request.reviewKey,
+    snapshotHash,
+    executionStatus: loopResult.executionStatus,
+    coverageStatus,
+    riskClosures: submission?.riskClosures ?? [],
+    rawFindings: submission?.findings ?? [],
+    unresolvedQuestions: submission?.unresolvedQuestions ?? [],
+    limitations: submission?.limitations ?? [],
+    terminationReason: loopResult.terminationReason,
+    evidenceManifest: {
+      ...manifestWithoutDigest,
+      packageDigest,
+    },
+    usage: loopResult.usage,
+  });
+
+  const defaultReportPath = join(outputWorkDir, 'raw-report.json');
+  atomicWriteJson(defaultReportPath, rawReport);
+  if (values.out?.trim()) {
+    const extraOut = resolve(values.out.trim());
+    if (extraOut !== defaultReportPath) {
+      atomicWriteJson(extraOut, rawReport);
+    }
+  }
+
+  out(
+    JSON.stringify({
+      runId: rawReport.runId,
+      attemptId: rawReport.attemptId,
+      executionStatus: rawReport.executionStatus,
+      coverageStatus: rawReport.coverageStatus,
+      findingsCount: rawReport.rawFindings.length,
+      terminationReason: rawReport.terminationReason,
+    }),
+  );
+  return EXIT_CODES[rawReport.executionStatus];
+}
+
+async function handleVerify(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      request: { type: 'string' },
+      report: { type: 'string' },
+      'receipt-dir': { type: 'string' },
+      'snapshot-dir': { type: 'string' },
+      'output-dir': { type: 'string' },
+      'empty-diff-receipt': { type: 'string' },
+      db: { type: 'string' },
+      'skeptic-outcomes': { type: 'string' },
+      'notification-context': { type: 'string' },
+      out: { type: 'string' },
+      'max-age-check': { type: 'boolean' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr verify --request <json> --receipt-dir <dir> [options]
+
+Options:
+  --request <json>               ReviewRequest JSON file path (required)
+  --report <json>                RawReviewReport JSON path (default: <outputWorkDir>/raw-report.json)
+  --receipt-dir <dir>            Gateway authoritative receipt directory (required)
+  --snapshot-dir <dir>           Immutable read-only snapshot dir (default: request)
+  --output-dir <dir>             Frozen output work dir (default: request)
+  --empty-diff-receipt <json>    Optional EmptyDiffReceipt JSON file
+  --db <path>                    Optional SQLite DB path for online atomic CAS commit
+  --skeptic-outcomes <json>      Optional control-plane P0 skeptic outcomes JSON array
+  --notification-context <json>  Optional VerifierNotificationContext JSON object
+  --out <json>                   Optional VerifiedReviewResult JSON output path
+  --max-age-check                Enforce strict frozen artifact checks`);
+    return EXIT_CODES.completed;
+  }
+
+  // Hard zero-credential security gate (fail-closed)
+  const forbiddenEnv = findForbiddenEnvVars(env, ['DEEPSEEK_API_KEY', 'GITLAB_WRITE_TOKEN'], ['FEISHU_']);
+  if (forbiddenEnv.length > 0) {
+    err(`Security error: verify refuses to run with forbidden credential environment variable(s): ${forbiddenEnv.join(', ')}`);
+    return EXIT_CODES.failed;
+  }
+
+  const requestPath = values.request?.trim();
+  const receiptDir = values['receipt-dir']?.trim();
+  if (!requestPath || !receiptDir) {
+    err('verify requires --request <json> and --receipt-dir <dir>');
+    return EXIT_CODES.failed;
+  }
+
+  const request = ReviewRequestSchema.parse(JSON.parse(readFileSync(resolve(requestPath), 'utf8')));
+  const rawReport = values.report?.trim()
+    ? RawReviewReportSchema.parse(JSON.parse(readFileSync(resolve(values.report.trim()), 'utf8')))
+    : undefined;
+  const emptyDiffReceipt = values['empty-diff-receipt']?.trim()
+    ? (JSON.parse(readFileSync(resolve(values['empty-diff-receipt'].trim()), 'utf8')) as EmptyDiffReceipt)
+    : undefined;
+  const skepticOutcomes: SkepticOutcomeInput[] | undefined = values['skeptic-outcomes']?.trim()
+    ? z.array(SkepticOutcomeInputSchema).parse(JSON.parse(readFileSync(resolve(values['skeptic-outcomes'].trim()), 'utf8')))
+    : undefined;
+  const notificationContext: VerifierNotificationContext | undefined = values['notification-context']?.trim()
+    ? VerifierNotificationContextSchema.parse(JSON.parse(readFileSync(resolve(values['notification-context'].trim()), 'utf8')))
+    : undefined;
+
+  const dbPath = values.db?.trim();
+  const outPath = values.out?.trim();
+  if (outPath) {
+    ensurePrivateParentDir(outPath);
+  }
+
+  if (dbPath && !existsSync(resolve(dbPath))) {
+    err(`Database file not found: ${dbPath}`);
+    return EXIT_CODES.failed;
+  }
+
+  const db = dbPath ? openDb(resolve(dbPath)) : undefined;
+  try {
+    let repository: StorageRepository | undefined;
+    if (db) {
+      migrate(db);
+      repository = new StorageRepository(db);
+    }
+
+    const result = verifyReviewPackage({
+      request,
+      rawReport,
+      receiptDir: resolve(receiptDir),
+      readOnlySnapshotDir: values['snapshot-dir']?.trim() ? resolve(values['snapshot-dir'].trim()) : undefined,
+      outputWorkDir: values['output-dir']?.trim() ? resolve(values['output-dir'].trim()) : undefined,
+      emptyDiffReceipt,
+      requireFrozenOutputDir: true,
+      skepticOutcomes,
+      repository,
+      notificationContext,
+      outputJsonPath: !repository && outPath ? resolve(outPath) : undefined,
+    });
+
+    if (repository && !result.committed) {
+      err(`Verification CAS commit missed for runId=${request.runId} attemptId=${request.attemptId}`);
+      return EXIT_CODES.failed;
+    }
+
+    if (repository && outPath) {
+      atomicWriteJson(outPath, result.verifiedResult);
+    }
+
+    out(
+      JSON.stringify({
+        runId: result.verifiedResult.runId,
+        attemptId: result.verifiedResult.attemptId,
+        executionStatus: result.verifiedResult.executionStatus,
+        coverageStatus: result.verifiedResult.coverageStatus,
+        findingVerdict: result.verifiedResult.findingVerdict,
+        highestSeverity: result.verifiedResult.highestSeverity,
+        committed: result.committed,
+        deliveryCount: result.deliveries.length,
+      }),
+    );
+
+    if (result.verifiedResult.executionStatus === 'COMPLETED') return EXIT_CODES.completed;
+    if (result.verifiedResult.executionStatus === 'PARTIAL') return EXIT_CODES.partial;
+    return EXIT_CODES.failed;
+  } finally {
+    db?.close();
+  }
+}
+
+async function handlePublish(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  out: (s: string) => void,
+  err: (s: string) => void,
+  fetchImpl?: typeof fetch,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: 'boolean', short: 'h' },
+      db: { type: 'string' },
+      'project-id': { type: 'string' },
+      'gitlab-url': { type: 'string' },
+      'bot-username': { type: 'string' },
+      'run-id': { type: 'string' },
+      'timeout-ms': { type: 'string' },
+    },
+    strict: true,
+  });
+
+  if (values.help) {
+    out(`Usage: kwcr publish --db <path> --project-id <id> --gitlab-url <url> --bot-username <name> [options]
+
+Options:
+  --db <path>             SQLite state database path (default: KW_DB_PATH)
+  --project-id <id>       GitLab project ID (required)
+  --gitlab-url <url>      GitLab base URL (default: GITLAB_URL)
+  --bot-username <name>   GitLab bot username for author identity verification (required)
+  --run-id <id>           Optional specific runId filter
+  --timeout-ms <ms>       Optional per-request HTTP timeout in milliseconds
+
+Environment variables:
+  GITLAB_WRITE_TOKEN      Required GitLab write token (fail-closed if absent)`);
+    return EXIT_CODES.completed;
+  }
+
+  // Hard credential isolation gate (fail-closed)
+  const forbiddenEnv = findForbiddenEnvVars(env, ['DEEPSEEK_API_KEY'], ['FEISHU_']);
+  if (forbiddenEnv.length > 0) {
+    err(`Security error: publish refuses to run with forbidden credential environment variable(s): ${forbiddenEnv.join(', ')}`);
+    return EXIT_CODES.failed;
+  }
+
+  const gitlabToken = env.GITLAB_WRITE_TOKEN?.trim();
+  if (!gitlabToken) {
+    err('Security error: publish requires non-empty GITLAB_WRITE_TOKEN in environment (fail-closed)');
+    return EXIT_CODES.failed;
+  }
+
+  const dbPath = values.db?.trim() || env.KW_DB_PATH?.trim();
+  const projectId = values['project-id']?.trim();
+  const gitlabBaseUrl = values['gitlab-url']?.trim() || env.GITLAB_URL?.trim();
+  const botUsername = values['bot-username']?.trim() || env.GITLAB_BOT_USERNAME?.trim();
+
+  if (!dbPath || !projectId || !gitlabBaseUrl || !botUsername) {
+    err('publish requires --db <path>, --project-id <id>, --gitlab-url <url>, and --bot-username <name>');
+    return EXIT_CODES.failed;
+  }
+
+  let timeoutMs: number | undefined;
+  if (values['timeout-ms'] !== undefined) {
+    timeoutMs = Number(values['timeout-ms']);
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      err('--timeout-ms must be a positive integer');
+      return EXIT_CODES.failed;
+    }
+  }
+
+  const resolvedDbPath = resolve(dbPath);
+  if (!existsSync(resolvedDbPath)) {
+    err(`Database file not found: ${dbPath}`);
+    return EXIT_CODES.failed;
+  }
+
+  const db = openDb(resolvedDbPath);
+  try {
+    migrate(db);
+    const repository = new StorageRepository(db);
+    const publisher = new GitLabPublisher({
+      repository,
+      gitlabBaseUrl,
+      gitlabToken,
+      projectId,
+      botUsername,
+      timeoutMs,
+      fetchImpl,
+    });
+    await publisher.publish(values['run-id']?.trim() || undefined);
+    out(JSON.stringify({ ok: true, projectId, runId: values['run-id']?.trim() ?? null }));
+    return EXIT_CODES.completed;
+  } finally {
+    db.close();
+  }
+}
+
 function handleMilestonePlaceholder(
   command: string,
-  milestone: 'Milestone 2' | 'Milestone 3',
+  milestone: 'Milestone 3',
   args: string[],
   out: (s: string) => void,
   err: (s: string) => void,
@@ -653,9 +1445,11 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
       case 'inspect':
         return await handleInspect(rest, env, out, err);
       case 'review':
+        return await handleReview(rest, env, out, err, io.signal, io.fetchImpl);
       case 'verify':
+        return await handleVerify(rest, env, out, err);
       case 'publish':
-        return handleMilestonePlaceholder(first, 'Milestone 2', rest, out, err);
+        return await handlePublish(rest, env, out, err, io.fetchImpl);
       case 'serve':
       case 'dashboard':
         return handleMilestonePlaceholder(first, 'Milestone 3', rest, out, err);

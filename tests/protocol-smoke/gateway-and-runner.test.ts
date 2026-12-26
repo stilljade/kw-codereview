@@ -1516,11 +1516,16 @@ test('CLI end-to-end smoke: 10 subcommands, doctor, CSV formula-injection guard,
   ]);
   assert.equal(cleanFlush.status, 0);
 
-  // (5) M2/M3 placeholder subcommands exit with code 3
-  for (const placeholder of ['review', 'verify', 'publish', 'serve', 'dashboard']) {
+  // (5) M2 subcommands support --help with exit code 0; M3 placeholder subcommands exit with code 3
+  for (const implemented of ['review', 'verify', 'publish']) {
+    const res = execCli([implemented, '--help']);
+    assert.equal(res.status, 0, `Expected exit code 0 for "${implemented} --help"`);
+    assert.match(res.stdout, new RegExp(`kwcr ${implemented}`));
+  }
+  for (const placeholder of ['serve', 'dashboard']) {
     const res = execCli([placeholder]);
     assert.equal(res.status, 3, `Expected exit code 3 for placeholder "${placeholder}"`);
-    assert.match(res.stderr, /Milestone [23]/);
+    assert.match(res.stderr, /Milestone 3/);
   }
 
   // (6) Missing DB path in inspect --stats exits non-zero with clear error, and ctl lease acquire/revoke works

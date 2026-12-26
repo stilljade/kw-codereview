@@ -24,6 +24,7 @@ export function normalizeToolSchema<T>(schema: T): T {
 }
 
 export const ReviewSubmissionSchema = validator.strictObject({
+  kind: validator.literal('final').optional(),
   findings: validator.array(ModelFindingInputSchema),
   riskClosures: validator.array(RiskClosureSchema).optional(),
   unresolvedQuestions: validator.array(validator.string()).optional(),
